@@ -15,7 +15,8 @@
 # build-hello/sdl3-wiiu-render.rpx (GX2 renderer),
 # build-hello/sdl3-wiiu-touch.rpx (GamePad touch, text input),
 # build-hello/sdl3-wiiu-usb.rpx (USB keyboard and mouse),
-# build-hello/sdl3-wiiu-lifecycle.rpx (memory cycles, HOME menu).
+# build-hello/sdl3-wiiu-lifecycle.rpx (memory cycles, HOME menu),
+# build-hello/sdl3-wiiu-gpu.rpx (SDL_gpu GX2 driver test suite).
 cmake_minimum_required(VERSION 3.16)
 project(sdl3-wiiu-hello LANGUAGES C)
 
@@ -73,3 +74,19 @@ add_executable(sdl3-wiiu-lifecycle lifecycle.c)
 target_link_libraries(sdl3-wiiu-lifecycle PRIVATE SDL3::SDL3)
 
 wut_create_rpx(sdl3-wiiu-lifecycle)
+
+# SDL_gpu test suite for the GX2 driver (src/gpu/gx2): runs the scenes with
+# self-checks and shows the results on the TV and the GamePad. The shaders are
+# pregenerated (.gsh); see gpu_suite/build_shaders.sh to regenerate them.
+# Configure with -DSDL_WIIU_GPU_TEST_CEMU=ON to run it on Cemu (uniforms are
+# invalidated on every push there).
+option(SDL_WIIU_GPU_TEST_CEMU "Build the SDL_gpu test suite for Cemu" OFF)
+add_executable(sdl3-wiiu-gpu gpu_suite/src/main.c gpu_suite/src/suite.c gpu_suite/src/scenes.c)
+target_include_directories(sdl3-wiiu-gpu PRIVATE gpu_suite gpu_suite/src)
+target_compile_options(sdl3-wiiu-gpu PRIVATE -Wall -Wno-unused-function)
+target_link_libraries(sdl3-wiiu-gpu PRIVATE SDL3::SDL3)
+if(SDL_WIIU_GPU_TEST_CEMU)
+  target_compile_definitions(sdl3-wiiu-gpu PRIVATE GPU_SUITE_CEMU)
+endif()
+
+wut_create_rpx(sdl3-wiiu-gpu)

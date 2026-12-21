@@ -187,6 +187,17 @@ GLSLCOMPILER=/path/to/glslcompiler SPIRVCROSS=/path/to/spirv-cross src/gpu/gx2/b
 
 The tool versions used are written at the top of each generated header.
 
+`test/wiiu/gpu_suite` is a test suite for this driver. It builds as
+`sdl3-wiiu-gpu.rpx` with the other Wii U tools (`SDL_WIIU_TOOLS`), runs about 90
+scenes with self-checks (clear, indexed and instanced draws, uniforms, textures
+and formats, depth and stencil, blending, copies, fences, mipmaps, array, 3D and
+cube textures, and the errors for the unsupported features), and shows the
+results on the TV and the GamePad. Any button moves to the next page. Some checks
+are visual and are listed as skipped. Configure with
+`-DSDL_WIIU_GPU_TEST_CEMU=ON` to run it on Cemu, which needs the uniforms to be
+invalidated on every push. The shaders are pregenerated; see
+`test/wiiu/gpu_suite/build_shaders.sh` to regenerate them.
+
 ## Input: touch and text
 
 The GamePad's touch panel is an SDL touch device. SDL's own touch
