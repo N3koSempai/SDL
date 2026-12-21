@@ -3653,7 +3653,17 @@ if(SDL_GPU)
     set(SDL_GPU_METAL 1)
     set(HAVE_SDL_GPU TRUE)
   endif()
-  if(SDL_RENDER_GPU AND HAVE_SDL_GPU)
+  if(WIIU AND SDL_VIDEO)
+    # gx2_driver.c #includes the other gx2_*.c files: it is a single translation unit, so it is not globbed.
+    sdl_glob_sources(
+      "${SDL3_SOURCE_DIR}/src/gpu/gx2/gx2_driver.c"
+      "${SDL3_SOURCE_DIR}/src/gpu/gx2/*.h"
+    )
+    set(SDL_GPU_GX2 1)
+    set(HAVE_SDL_GPU TRUE)
+  endif()
+  # Wii U: the GPU render driver needs shaders for the GX2 backend, which do not exist yet; keep the existing wiiu renderer.
+  if(SDL_RENDER_GPU AND HAVE_SDL_GPU AND NOT WIIU)
     set(SDL_VIDEO_RENDER_GPU 1)
     set(HAVE_RENDER_GPU TRUE)
   endif()

@@ -315,6 +315,9 @@ static const SDL_GPUBootstrap *backends[] = {
 #ifdef SDL_GPU_PRIVATE
     &PrivateGPUDriver,
 #endif
+#ifdef SDL_GPU_GX2
+    &GX2Driver,
+#endif
 #ifdef SDL_GPU_METAL
     &MetalDriver,
 #endif
