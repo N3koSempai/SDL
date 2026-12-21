@@ -131,6 +131,62 @@ HOME and exit
 `docs/wiiu/hello/lifecycle.c` builds as `sdl3-wiiu-lifecycle.rpx` (memory
 cycles and a HOME test).
 
+## GPU: the GX2 backend of SDL_gpu
+
+`src/gpu/gx2` is an SDL_gpu driver on top of GX2. Its name is `gx2`
+(`SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_PRIVATE, ..., "gx2")`, or leave the
+name `NULL`: it is the only SDL_gpu driver on Wii U). It needs SDL's video to be
+initialized (`SDL_Init(SDL_INIT_VIDEO)`) and, like the rest of the Wii U port,
+GPU work is meant to be submitted from the main thread: the foreground is
+released and regained from the event pump on that thread.
+
+* Shaders must be `SDL_GPU_SHADERFORMAT_PRIVATE`: `.gsh` files made with
+  [CafeGLSL](https://github.com/Exzap/CafeGLSL) (`glslcompiler --uniform-mode
+  block`), usually from GLSL 330 produced by SPIRV-Cross from SPIR-V. SPIR-V
+  and the other formats are not accepted by this driver.
+* Not supported (the call fails with an explicit `SDL_GetError()` message, it
+  never hangs): compute shaders and compute passes; storage buffers and storage
+  textures; indirect draws; MSAA textures and pipelines; cubemap arrays;
+  `SDL_CancelGPUCommandBuffer`; copies between textures of different formats,
+  partial copies of depth textures and downloads of depth textures; present
+  modes other than VSYNC and IMMEDIATE; swapchain compositions other than SDR;
+  texture formats, vertex attribute formats and primitive types that GX2 has
+  no equivalent for.
+* While the foreground is not held (HOME menu) or ProcUI has shut down, the
+  driver skips the GX2 calls that flush, wait for the GPU or invalidate
+  caches: they never return once the HOME menu is closing the application.
+  Resources can still be released and the device destroyed at that point.
+* Only one GPU device can exist at a time.
+* The SDL_GPU render driver (`SDL_RENDER_GPU`) is off by default on Wii U,
+  because there are no GX2 render shaders yet; the `wiiu` renderer is used.
+
+Hints:
+
+* `SDL_GPU_GX2_RT_MEMORY` = `mem1` | `mem2`: where render targets go. It only
+  applies to targets with one mip level and no depth slices; all others are in
+  MEM2. Unset or any other value: the driver tries MEM1 (the 32 MiB of fast
+  embedded memory) and falls back to MEM2 if there is none left. `mem2` never
+  uses MEM1. `mem1` requires it: creating the texture fails if MEM1 is full.
+  The hint is read each time a texture is created, and the last value set is
+  kept if it is later unset.
+* `SDL_GPU_GX2_UBO_RING_KB`: size in KiB of each of the 3 regions of the
+  uniform ring (64 to 32768, default 8192, that is 24 MiB of MEM2 in total).
+  Lower it if the application does not push many uniforms per frame.
+* `SDL_GPU_GX2_UBO_INVALIDATE` = `perpush` | `region` | `region_dcz`: how uniform
+  memory is invalidated. The default is `region_dcz`, the fastest on hardware;
+  `perpush` invalidates on every push and is needed on Cemu.
+
+The driver's internal blit and mipmap shaders are pregenerated in
+`src/gpu/gx2/blit*_gsh.h`. To regenerate them after changing
+the sources in `src/gpu/gx2/shaders`, install `glslangValidator`, `spirv-cross` and
+CafeGLSL, then run
+
+```
+GLSLCOMPILER=/path/to/glslcompiler SPIRVCROSS=/path/to/spirv-cross src/gpu/gx2/build_shaders.sh
+```
+
+The tool versions used are written at the top of each generated header.
+
 ## Input: touch and text
 
 The GamePad's touch panel is an SDL touch device. SDL's own touch

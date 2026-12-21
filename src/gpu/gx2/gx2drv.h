@@ -1,3 +1,24 @@
+/*
+  Simple DirectMedia Layer
+  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+*/
+
 /* SDL_gpu driver for GX2 (Wii U). Defines the GX2Driver bootstrap.
  * Model: GX2 queues commands immediately, so an SDL_GPUCommandBuffer is a thin state context, not a recording. */
 #ifndef GX2DRV_H
@@ -32,7 +53,6 @@
 #define GX2D_MAX_STAGE_UBO   MAX_UNIFORM_BUFFERS_PER_STAGE
 #define GX2D_MAX_SAMPLERS    MAX_TEXTURE_SAMPLERS_PER_STAGE
 #define GX2D_UBO_REGIONS     3
-#define GX2D_UBO_REGION_SIZE (8 * 1024 * 1024)   /* 8 MiB: ~16000 pushes of 256 B per frame without waiting for the GPU */
 #define GX2D_MAX_CMDBUFS     8
 #define GX2D_MAX_WINDOWS     2
 
@@ -252,6 +272,7 @@ struct GX2DRenderer
     OSTime epoch_ts[256];
     bool listener_added;
     Uint32 frames_in_flight;
+    Uint32 ubo_region_size;     /* bytes per uniform ring region (hint SDL_GPU_GX2_UBO_RING_KB) */
     int mem1_policy;            /* 0 auto, 1 force MEM1, 2 force MEM2 (hint SDL_GPU_GX2_RT_MEMORY) */
     float point_size;
     SDL_GPUShader *blit_vs[4], *blit_fs[4];   /* internal Blit/GenerateMipmaps shaders per source type: 2D, array, 3D, cube (created lazily) */

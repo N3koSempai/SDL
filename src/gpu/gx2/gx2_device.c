@@ -1,3 +1,24 @@
+/*
+  Simple DirectMedia Layer
+  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+*/
+
 /* Device, windows/swapchain, command buffers, fences and support queries of the SDL_gpu -> GX2 driver.
  * Compiled inside gx2_driver.c (single translation unit, goes last: it uses the static functions of the others). */
 
@@ -83,24 +104,35 @@ void GX2D_RingInvalidateRegion(GX2DRenderer *r)
     if (r->ubo_perpush_inval) {
         return;   /* per-push mode: every push already invalidates its range */
     }
-    GX2D_Invalidate(GX2_INVALIDATE_MODE_UNIFORM_BLOCK, (Uint8 *)r->ubo_ring + (size_t)r->ubo_region * GX2D_UBO_REGION_SIZE,
-                  GX2D_UBO_REGION_SIZE);
+    GX2D_Invalidate(GX2_INVALIDATE_MODE_UNIFORM_BLOCK, (Uint8 *)r->ubo_ring + (size_t)r->ubo_region * r->ubo_region_size,
+                  r->ubo_region_size);
+}
+
+/* Size of each of the GX2D_UBO_REGIONS uniform regions: hint SDL_GPU_GX2_UBO_RING_KB (default 8192 = 8 MiB per region). */
+static Uint32 GX2D_UboRegionSize(void)
+{
+    const char *h = SDL_GetHint("SDL_GPU_GX2_UBO_RING_KB");
+    long v = h ? SDL_strtol(h, NULL, 10) : 0;
+    if (v < 64 || v > 32768) {
+        v = 8192;
+    }
+    return (Uint32)v * 1024u;
 }
 
 void *GX2D_RingAlloc(GX2DRenderer *r, Uint32 size)
 {
     size = (size + 0xFF) & ~0xFFu;
-    if (size > GX2D_UBO_REGION_SIZE) {
+    if (size > r->ubo_region_size) {
         SDL_SetError("SDL_gpu/GX2: uniform of %u bytes exceeds the ring buffer", (unsigned)size);
         return NULL;
     }
-    if (r->ubo_off + size > GX2D_UBO_REGION_SIZE) {
+    if (r->ubo_off + size > r->ubo_region_size) {
         /* region exhausted within a frame: wait for the GPU and reuse it (correct, though it stalls) */
         GX2D_DrawDone();
         r->ubo_off = 0;
         GX2D_RingInvalidateRegion(r);
     }
-    void *p = (Uint8 *)r->ubo_ring + (size_t)r->ubo_region * GX2D_UBO_REGION_SIZE + r->ubo_off;
+    void *p = (Uint8 *)r->ubo_ring + (size_t)r->ubo_region * r->ubo_region_size + r->ubo_off;
     r->ubo_off += size;
     return p;
 }
@@ -735,6 +767,10 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
         SDL_SetError("SDL_gpu/GX2: the Wii U video is not initialized (call SDL_Init(SDL_INIT_VIDEO) first)");
         return NULL;
     }
+    if (g_gx2d_vdata) {
+        SDL_SetError("SDL_gpu/GX2: only one GPU device can exist at a time (the GX2 context is shared)");
+        return NULL;
+    }
     GX2DRenderer *r = (GX2DRenderer *)SDL_calloc(1, sizeof(*r));
     SDL_GPUDevice *result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(*result));
     if (!r || !result) {
@@ -745,11 +781,14 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     r->vdev = vdev;
     r->vdata = (SDL_VideoData *)vdev->internal;
     g_gx2d_vdata = r->vdata;
+    r->ubo_region_size = GX2D_UboRegionSize();
+    SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "GX2 uniform ring: %d x %u KiB", GX2D_UBO_REGIONS, (unsigned)(r->ubo_region_size / 1024));
     r->frames_in_flight = 2;
     r->point_size = 1.0f;
-    r->ubo_ring = GX2D_Alloc(GX2D_UBO_REGIONS * GX2D_UBO_REGION_SIZE, GX2_UNIFORM_BLOCK_ALIGNMENT);
+    r->ubo_ring = GX2D_Alloc(GX2D_UBO_REGIONS * r->ubo_region_size, GX2_UNIFORM_BLOCK_ALIGNMENT);
     if (!r->ubo_ring) {
         SDL_SetError("SDL_gpu/GX2: out of memory for the uniform ring buffer");
+        g_gx2d_vdata = NULL;
         SDL_free(r);
         SDL_free(result);
         return NULL;
@@ -764,7 +803,7 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     r->props = SDL_CreateProperties();
     SDL_SetStringProperty(r->props, SDL_PROP_GPU_DEVICE_NAME_STRING, "Wii U GX2 (Latte)");
     SDL_SetStringProperty(r->props, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, "SDL_gpu GX2");
-    SDL_SetStringProperty(r->props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "project-owned driver (outside SDL)");
+    SDL_SetStringProperty(r->props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "SDL GX2 backend (src/gpu/gx2)");
 
     ASSIGN_DRIVER(GX2D)
     result->driverData = (SDL_GPURenderer *)r;
