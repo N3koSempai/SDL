@@ -372,7 +372,13 @@ dep_option(SDL_RENDER_D3D          "Enable the Direct3D 9 render driver" ON "SDL
 dep_option(SDL_RENDER_D3D11        "Enable the Direct3D 11 render driver" ON "SDL_RENDER;SDL_DIRECTX" OFF)
 dep_option(SDL_RENDER_D3D12        "Enable the Direct3D 12 render driver" ON "SDL_RENDER;SDL_DIRECTX" OFF)
 dep_option(SDL_RENDER_METAL        "Enable the Metal render driver" ON "SDL_RENDER;APPLE" OFF)
-dep_option(SDL_RENDER_GPU          "Enable the SDL_GPU render driver" ON "SDL_RENDER;SDL_GPU" OFF)
+if(WIIU)
+  # no GX2 render shaders yet: off by default, but it can be enabled explicitly
+  set(SDL_RENDER_GPU_DEFAULT OFF)
+else()
+  set(SDL_RENDER_GPU_DEFAULT ON)
+endif()
+dep_option(SDL_RENDER_GPU          "Enable the SDL_GPU render driver" ${SDL_RENDER_GPU_DEFAULT} "SDL_RENDER;SDL_GPU" OFF)
 dep_option(SDL_VIVANTE             "Use Vivante EGL video driver" ON "${UNIX_SYS};SDL_CPU_ARM32" OFF)
 dep_option(SDL_VULKAN              "Enable Vulkan support" ON "SDL_VIDEO;ANDROID OR APPLE OR LINUX OR FREEBSD OR OPENBSD OR WINDOWS" OFF)
 dep_option(SDL_RENDER_VULKAN       "Enable the Vulkan render driver" ON "SDL_RENDER;SDL_VULKAN" OFF)
@@ -3651,6 +3657,15 @@ if(SDL_GPU)
       "${SDL3_SOURCE_DIR}/src/gpu/metal/*.h"
     )
     set(SDL_GPU_METAL 1)
+    set(HAVE_SDL_GPU TRUE)
+  endif()
+  if(WIIU AND SDL_VIDEO)
+    # gx2_driver.c #includes the other gx2_*.c files: it is a single translation unit, so it is not globbed.
+    sdl_glob_sources(
+      "${SDL3_SOURCE_DIR}/src/gpu/gx2/gx2_driver.c"
+      "${SDL3_SOURCE_DIR}/src/gpu/gx2/*.h"
+    )
+    set(SDL_GPU_GX2 1)
     set(HAVE_SDL_GPU TRUE)
   endif()
   if(SDL_RENDER_GPU AND HAVE_SDL_GPU)

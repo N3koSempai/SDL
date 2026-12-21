@@ -1,0 +1,828 @@
+/*
+  Simple DirectMedia Layer
+  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+*/
+
+/* Device, windows/swapchain, command buffers, fences and support queries of the SDL_gpu -> GX2 driver.
+ * Compiled inside gx2_driver.c (single translation unit, goes last: it uses the static functions of the others). */
+
+/* ---------- memory / deferred frees ---------- */
+
+/* Optional external allocator (e.g. when SDL runs inside a module: use the application's default heap instead of the small module heap). NULL by default. */
+void *(*gx2d_ext_alloc)(uint32_t size, int32_t align) = NULL;
+void (*gx2d_ext_free)(void *p) = NULL;
+
+void *GX2D_Alloc(Uint32 size, Uint32 align)
+{
+    int32_t al = (int32_t)(align < 0x40 ? 0x40 : align);
+    void *p = gx2d_ext_alloc ? gx2d_ext_alloc(size ? size : 1, al) : MEMAllocFromDefaultHeapEx(size ? size : 1, al);
+    if (p) {
+        SDL_memset(p, 0, size);
+        DCFlushRange(p, size);   /* dirty cache lines would overwrite what the GPU writes */
+    }
+    return p;
+}
+
+void GX2D_Free(void *p)
+{
+    if (p) {
+        if (gx2d_ext_free) {
+            gx2d_ext_free(p);
+        } else {
+            MEMFreeToDefaultHeap(p);
+        }
+    }
+}
+
+void GX2D_Defer(GX2DRenderer *r, void (*fn)(GX2DRenderer *, void *), void *arg)
+{
+    if (r->num_deferred == r->deferred_cap) {
+        Uint32 cap = r->deferred_cap ? r->deferred_cap * 2 : 64;
+        GX2DDeferred *n = (GX2DDeferred *)SDL_realloc(r->deferred, cap * sizeof(*n));
+        if (!n) {
+            /* no memory for the list: free now, waiting for the GPU */
+            GX2D_DrawDone();
+            fn(r, arg);
+            return;
+        }
+        r->deferred = n;
+        r->deferred_cap = cap;
+    }
+    GX2D_Flush();
+    r->deferred[r->num_deferred].fn = fn;
+    r->deferred[r->num_deferred].arg = arg;
+    r->deferred[r->num_deferred].ts = GX2GetLastSubmittedTimeStamp();
+    r->num_deferred++;
+}
+
+void GX2D_CollectDeferred(GX2DRenderer *r)
+{
+    OSTime retired = GX2GetRetiredTimeStamp();
+    Uint32 j = 0;
+    for (Uint32 i = 0; i < r->num_deferred; i++) {
+        if (r->deferred[i].ts <= retired) {
+            r->deferred[i].fn(r, r->deferred[i].arg);
+        } else {
+            r->deferred[j++] = r->deferred[i];
+        }
+    }
+    r->num_deferred = j;
+}
+
+void GX2D_WaitEpoch(GX2DRenderer *r, Uint32 epoch)
+{
+    if (epoch && epoch <= r->submit_epoch && r->submit_epoch - epoch < 256) {
+        OSTime ts = r->epoch_ts[epoch & 255];
+        if (ts > GX2GetRetiredTimeStamp()) {
+            GX2D_WaitTimeStamp(ts);
+        }
+    }
+}
+
+/* ---------- uniform ring ---------- */
+
+/* The GPU uniform cache can only hold stale lines from earlier uses of the region: it is invalidated entirely
+   when the region starts being used (later pushes write new addresses, never repeated within the frame). */
+void GX2D_RingInvalidateRegion(GX2DRenderer *r)
+{
+    if (r->ubo_perpush_inval) {
+        return;   /* per-push mode: every push already invalidates its range */
+    }
+    GX2D_Invalidate(GX2_INVALIDATE_MODE_UNIFORM_BLOCK, (Uint8 *)r->ubo_ring + (size_t)r->ubo_region * r->ubo_region_size,
+                  r->ubo_region_size);
+}
+
+/* Size of each of the GX2D_UBO_REGIONS uniform regions: hint SDL_GPU_GX2_UBO_RING_KB (default 8192 = 8 MiB per region). */
+static Uint32 GX2D_UboRegionSize(void)
+{
+    const char *h = SDL_GetHint("SDL_GPU_GX2_UBO_RING_KB");
+    long v = h ? SDL_strtol(h, NULL, 10) : 0;
+    if (v < 64 || v > 32768) {
+        v = 8192;
+    }
+    return (Uint32)v * 1024u;
+}
+
+void *GX2D_RingAlloc(GX2DRenderer *r, Uint32 size)
+{
+    size = (size + 0xFF) & ~0xFFu;
+    if (size > r->ubo_region_size) {
+        SDL_SetError("SDL_gpu/GX2: uniform of %u bytes exceeds the ring buffer", (unsigned)size);
+        return NULL;
+    }
+    if (r->ubo_off + size > r->ubo_region_size) {
+        /* region exhausted within a frame: wait for the GPU and reuse it (correct, though it stalls) */
+        GX2D_DrawDone();
+        r->ubo_off = 0;
+        GX2D_RingInvalidateRegion(r);
+    }
+    void *p = (Uint8 *)r->ubo_ring + (size_t)r->ubo_region * r->ubo_region_size + r->ubo_off;
+    r->ubo_off += size;
+    return p;
+}
+
+void GX2D_RingReset(GX2DRenderer *r)
+{
+    /* end of frame: the region is tied to the last submit and the next one is used */
+    GX2D_Flush();
+    r->ubo_ts[r->ubo_region] = GX2GetLastSubmittedTimeStamp();
+    r->ubo_region = (r->ubo_region + 1) % GX2D_UBO_REGIONS;
+    r->ubo_off = 0;
+    if (r->ubo_ts[r->ubo_region] > GX2GetRetiredTimeStamp()) {
+        GX2D_WaitTimeStamp(r->ubo_ts[r->ubo_region]);
+    }
+    GX2D_RingInvalidateRegion(r);
+}
+
+/* ---------- device ---------- */
+
+static void GX2D_ForegroundListener(bool acquired, void *userdata)
+{
+    GX2D_Mem1Lost((GX2DRenderer *)userdata, acquired);
+}
+
+static bool GX2D_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
+{
+    (void)props;
+    return _this && _this->name && SDL_strcmp(_this->name, "wiiu") == 0;
+}
+
+static void GX2D_DestroyDevice(SDL_GPUDevice *device)
+{
+    GX2DRenderer *r = (GX2DRenderer *)device->driverData;
+    GX2D_DrawDone();
+    BlitShutdown(r);
+    GX2D_CollectDeferred(r);
+    for (Uint32 i = 0; i < r->num_deferred; i++) {
+        r->deferred[i].fn(r, r->deferred[i].arg);
+    }
+    r->num_deferred = 0;
+    if (r->listener_added) {
+        WIIU_RemoveForegroundListener(GX2D_ForegroundListener, r);
+    }
+    for (Uint32 i = 0; i < r->num_windows; i++) {
+        SDL_free(r->windows[i].swap);
+    }
+    GX2D_Free(r->ubo_ring);
+    SDL_free(r->deferred);
+    for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
+        SDL_free(r->cmdbufs[i].downloads);
+    }
+    SDL_DestroyProperties(r->props);
+    g_gx2d_vdata = NULL;
+    SDL_free(r);
+    SDL_free(device);
+}
+
+static SDL_PropertiesID GX2D_GetDeviceProperties(SDL_GPUDevice *device)
+{
+    return ((GX2DRenderer *)device->driverData)->props;
+}
+
+
+/* ---------- windows / swapchain ---------- */
+
+static GX2DWindow *GX2D_FindWindow(GX2DRenderer *r, SDL_Window *w, Uint32 *index)
+{
+    for (Uint32 i = 0; i < r->num_windows; i++) {
+        if (r->windows[i].window == w) {
+            if (index) {
+                *index = i;
+            }
+            return &r->windows[i];
+        }
+    }
+    return NULL;
+}
+
+static bool GX2D_SupportsSwapchainComposition(SDL_GPURenderer *d, SDL_Window *w, SDL_GPUSwapchainComposition c)
+{
+    (void)d;
+    (void)w;
+    return c == SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
+}
+
+static bool GX2D_SupportsPresentMode(SDL_GPURenderer *d, SDL_Window *w, SDL_GPUPresentMode m)
+{
+    (void)d;
+    (void)w;
+    return m == SDL_GPU_PRESENTMODE_VSYNC || m == SDL_GPU_PRESENTMODE_IMMEDIATE;
+}
+
+static bool GX2D_ClaimWindow(SDL_GPURenderer *driverData, SDL_Window *window)
+{
+    GX2DRenderer *r = (GX2DRenderer *)driverData;
+    if (GX2D_FindWindow(r, window, NULL)) {
+        return SDL_SetError("SDL_gpu/GX2: the window is already claimed");
+    }
+    if (r->num_windows >= GX2D_MAX_WINDOWS) {
+        return SDL_SetError("SDL_gpu/GX2: at most %d windows (TV and GamePad)", GX2D_MAX_WINDOWS);
+    }
+    SDL_WindowData *wd = (SDL_WindowData *)window->internal;
+    if (!wd) {
+        return SDL_SetError("SDL_gpu/GX2: the window has no Wii U data");
+    }
+    GX2DWindow *w = &r->windows[r->num_windows];
+    SDL_zerop(w);
+    w->window = window;
+    if (wd->target & WIIU_TARGET_TV) {
+        w->output = WIIU_OUTPUT_TV;
+        w->mirror_to_drc = (wd->target & WIIU_TARGET_DRC) != 0;
+    } else {
+        w->output = WIIU_OUTPUT_DRC;
+    }
+    for (Uint32 i = 0; i < r->num_windows; i++) {
+        if (r->windows[i].output == w->output) {
+            /* the requested screen already has a window: if the other one is free it is used (so a second "normal" SDL_CreateWindow
+               ends up on the GamePad instead of failing) */
+            int other = w->output == WIIU_OUTPUT_TV ? WIIU_OUTPUT_DRC : WIIU_OUTPUT_TV;
+            bool other_free = true;
+            for (Uint32 k = 0; k < r->num_windows; k++) {
+                other_free = other_free && r->windows[k].output != other;
+            }
+            if (!other_free) {
+                return SDL_SetError("SDL_gpu/GX2: windows are already claimed on both screens");
+            }
+            SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: %s screen is busy; the window is assigned to %s", w->output == WIIU_OUTPUT_TV ? "TV" : "GamePad", other == WIIU_OUTPUT_TV ? "TV" : "GamePad");
+            w->output = other;
+            w->mirror_to_drc = false;
+            break;
+        }
+    }
+    w->swap = GX2D_WrapSwapchain(r, &r->vdata->outputs[w->output]);
+    if (!w->swap) {
+        return false;
+    }
+    w->present_mode = SDL_GPU_PRESENTMODE_VSYNC;
+    WIIU_SetSwapInterval(r->vdata, 1);
+    r->num_windows++;
+    return true;
+}
+
+static void GX2D_ReleaseWindow(SDL_GPURenderer *driverData, SDL_Window *window)
+{
+    GX2DRenderer *r = (GX2DRenderer *)driverData;
+    Uint32 i;
+    if (!GX2D_FindWindow(r, window, &i)) {
+        return;
+    }
+    GX2D_DrawDone();
+    SDL_free(r->windows[i].swap);
+    for (Uint32 k = i; k + 1 < r->num_windows; k++) {
+        r->windows[k] = r->windows[k + 1];
+    }
+    r->num_windows--;
+}
+
+static bool GX2D_SetSwapchainParameters(SDL_GPURenderer *driverData, SDL_Window *window,
+                                        SDL_GPUSwapchainComposition c, SDL_GPUPresentMode m)
+{
+    GX2DRenderer *r = (GX2DRenderer *)driverData;
+    GX2DWindow *w = GX2D_FindWindow(r, window, NULL);
+    if (!w) {
+        return SDL_SetError("SDL_gpu/GX2: window not claimed");
+    }
+    if (!GX2D_SupportsSwapchainComposition(driverData, window, c)) {
+        return SDL_SetError("SDL_gpu/GX2: only SDR composition is supported");
+    }
+    if (!GX2D_SupportsPresentMode(driverData, window, m)) {
+        return SDL_SetError("SDL_gpu/GX2: present mode not supported (only VSYNC and IMMEDIATE)");
+    }
+    w->present_mode = m;
+    return WIIU_SetSwapInterval(r->vdata, m == SDL_GPU_PRESENTMODE_IMMEDIATE ? 0 : 1);
+}
+
+static bool GX2D_SetAllowedFramesInFlight(SDL_GPURenderer *driverData, Uint32 n)
+{
+    GX2DRenderer *r = (GX2DRenderer *)driverData;
+    if (n < 1 || n > MAX_FRAMES_IN_FLIGHT) {
+        return SDL_SetError("SDL_gpu/GX2: frames in flight out of range (1..%d)", MAX_FRAMES_IN_FLIGHT);
+    }
+    r->frames_in_flight = n;
+    return true;
+}
+
+static SDL_GPUTextureFormat GX2D_GetSwapchainTextureFormat(SDL_GPURenderer *driverData, SDL_Window *window)
+{
+    (void)driverData;
+    (void)window;
+    return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+}
+
+/* ---------- command buffers ---------- */
+
+static SDL_GPUCommandBuffer *GX2D_AcquireCommandBuffer(SDL_GPURenderer *driverData)
+{
+    GX2DRenderer *r = (GX2DRenderer *)driverData;
+    GX2D_CollectDeferred(r);
+    {
+        const char *m = SDL_GetHint("SDL_GPU_GX2_UBO_INVALIDATE");
+        /* default: region_dcz (validated on hardware, 0.74 us/draw). "perpush" = GX2Invalidate per push (needed on Cemu). */
+        bool perpush = m && SDL_strcmp(m, "perpush") == 0;
+        if (r->ubo_perpush_inval && !perpush) {
+            GX2D_RingInvalidateRegion(r);   /* back to per-region mode: invalidate what was already used */
+        }
+        r->ubo_perpush_inval = perpush;
+        r->ubo_mode = perpush ? 0 : (m && SDL_strcmp(m, "region") == 0 ? 1 : 2);
+    }
+    for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
+        GX2DCommandBuffer *cb = &r->cmdbufs[i];
+        if (!cb->used) {
+            GX2DDownload *dl = cb->downloads;
+            Uint32 cap = cb->download_cap;
+            SDL_zerop(cb);
+            cb->r = r;
+            cb->downloads = dl;
+            cb->download_cap = cap;
+            cb->used = true;
+            cb->common.device = NULL;   /* filled in by SDL_gpu.c */
+            cb->stencil_ref = 0;
+            return (SDL_GPUCommandBuffer *)cb;
+        }
+    }
+    SDL_SetError("SDL_gpu/GX2: too many command buffers at once (max. %d; GX2 records in order, use few)", GX2D_MAX_CMDBUFS);
+    return NULL;
+}
+
+static bool GX2D_AcquireSwapchainTexture(SDL_GPUCommandBuffer *commandBuffer, SDL_Window *window,
+                                         SDL_GPUTexture **tex, Uint32 *w, Uint32 *h)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    GX2DRenderer *r = cb->r;
+    Uint32 idx;
+    GX2DWindow *win = GX2D_FindWindow(r, window, &idx);
+    if (!win) {
+        return SDL_SetError("SDL_gpu/GX2: window not claimed");
+    }
+    WIIU_Output *out = &r->vdata->outputs[win->output];
+    *tex = NULL;
+    if (w) {
+        *w = 0;
+    }
+    if (h) {
+        *h = 0;
+    }
+    if (!r->vdata->has_foreground || !out->color_buffer.surface.image) {
+        return true;   /* in the background (HOME): no texture this frame, as SDL_gpu allows */
+    }
+    GX2DTexture *t = win->swap;
+    t->color = out->color_buffer;
+    t->surface = out->color_buffer.surface;
+    t->common.info.width = out->width;
+    t->common.info.height = out->height;
+    cb->swap_tex[idx] = (SDL_GPUTexture *)t;
+    cb->present_mask |= 1u << idx;
+    cb->common.swapchain_texture_acquired = true;
+    *tex = (SDL_GPUTexture *)t;
+    if (w) {
+        *w = out->width;
+    }
+    if (h) {
+        *h = out->height;
+    }
+    return true;
+}
+
+static bool GX2D_WaitForSwapchain(SDL_GPURenderer *driverData, SDL_Window *window)
+{
+    (void)driverData;
+    (void)window;
+    return true;   /* WIIU_PresentOutputs waits for the previous swap when presenting */
+}
+
+static bool GX2D_WaitAndAcquireSwapchainTexture(SDL_GPUCommandBuffer *cb, SDL_Window *window,
+                                                SDL_GPUTexture **tex, Uint32 *w, Uint32 *h)
+{
+    return GX2D_AcquireSwapchainTexture(cb, window, tex, w, h);
+}
+
+static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);
+
+static void GX2D_PresentIfReady(GX2DCommandBuffer *cb)
+{
+    GX2DRenderer *r = cb->r;
+    bool again = false;
+    for (Uint32 i = 0; i < r->num_windows; i++) {
+        if (cb->present_mask & (1u << i)) {
+            if (r->windows[i].presented) {
+                again = true;   /* same window twice: the frame is considered finished */
+            }
+            r->windows[i].presented = true;
+        }
+    }
+    bool all = true;
+    for (Uint32 i = 0; i < r->num_windows; i++) {
+        all = all && r->windows[i].presented;
+    }
+    if (!(all || again)) {
+        return;
+    }
+    WIIU_Output *outs = r->vdata->outputs;
+    for (Uint32 i = 0; i < r->num_windows; i++) {
+        GX2DWindow *w = &r->windows[i];
+        if (w->mirror_to_drc) {
+            outs[WIIU_OUTPUT_DRC].mirror_src = &outs[WIIU_OUTPUT_TV];
+        }
+        w->presented = false;
+    }
+    WIIU_PresentOutputs(r->vdata);
+    GX2D_RingReset(r);
+}
+
+static bool GX2D_SubmitInternal(GX2DCommandBuffer *cb, OSTime *out_ts)
+{
+    GX2DRenderer *r = cb->r;
+    GX2D_Flush();
+    if (cb->num_downloads) {
+        GX2D_FlushDownloads(cb);
+    }
+    if (cb->present_mask) {
+        GX2D_PresentIfReady(cb);
+    }
+    GX2D_Flush();
+    r->submit_epoch++;
+    r->epoch_ts[r->submit_epoch & 255] = GX2GetLastSubmittedTimeStamp();
+    if (out_ts) {
+        *out_ts = r->epoch_ts[r->submit_epoch & 255];
+    }
+    cb->used = false;
+    return true;
+}
+
+static bool GX2D_Submit(SDL_GPUCommandBuffer *commandBuffer)
+{
+    return GX2D_SubmitInternal((GX2DCommandBuffer *)commandBuffer, NULL);
+}
+
+static SDL_GPUFence *GX2D_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuffer)
+{
+    OSTime ts = 0;
+    GX2D_SubmitInternal((GX2DCommandBuffer *)commandBuffer, &ts);
+    GX2DFence *f = (GX2DFence *)SDL_calloc(1, sizeof(*f));
+    if (!f) {
+        return NULL;
+    }
+    f->ts = ts;
+    f->refcount = 1;
+    return (SDL_GPUFence *)f;
+}
+
+static bool GX2D_Cancel(SDL_GPUCommandBuffer *commandBuffer)
+{
+    (void)commandBuffer;
+    /* GX2 already queued the commands when they were recorded: they cannot be discarded. */
+    return GX2D_UNSUPPORTED("SDL_CancelGPUCommandBuffer (GX2 records immediately)");
+}
+
+static bool GX2D_Wait(SDL_GPURenderer *driverData)
+{
+    GX2D_DrawDone();
+    GX2D_CollectDeferred((GX2DRenderer *)driverData);
+    return true;
+}
+
+static bool GX2D_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GPUFence *const *fences, Uint32 n)
+{
+    (void)driverData;
+    OSTime best = 0;
+    bool any_done = false;
+    for (Uint32 i = 0; i < n; i++) {
+        OSTime ts = ((GX2DFence *)fences[i])->ts;
+        if (waitAll) {
+            if (ts > best) {
+                best = ts;
+            }
+        } else {
+            if (ts <= GX2GetRetiredTimeStamp()) {
+                any_done = true;
+            } else if (best == 0 || ts < best) {
+                best = ts;
+            }
+        }
+    }
+    if (!any_done && best) {
+        GX2D_WaitTimeStamp(best);
+    }
+    return true;
+}
+
+static bool GX2D_QueryFence(SDL_GPURenderer *driverData, SDL_GPUFence *fence)
+{
+    (void)driverData;
+    return ((GX2DFence *)fence)->ts <= GX2GetRetiredTimeStamp();
+}
+
+static void GX2D_ReleaseFence(SDL_GPURenderer *driverData, SDL_GPUFence *fence)
+{
+    (void)driverData;
+    SDL_free(fence);
+}
+
+/* ---------- downloads (completed in Submit) ---------- */
+
+void GX2D_QueueDownload(GX2DCommandBuffer *cb, const GX2DDownload *d)
+{
+    if (cb->num_downloads == cb->download_cap) {
+        Uint32 cap = cb->download_cap ? cb->download_cap * 2 : 8;
+        GX2DDownload *n = (GX2DDownload *)SDL_realloc(cb->downloads, cap * sizeof(*n));
+        if (!n) {
+            return;
+        }
+        cb->downloads = n;
+        cb->download_cap = cap;
+    }
+    cb->downloads[cb->num_downloads++] = *d;
+}
+
+static void GX2D_FlushDownloads(GX2DCommandBuffer *cb)
+{
+    GX2D_DrawDone();   /* the GPU finishes the copies to the linear surfaces */
+    for (Uint32 i = 0; i < cb->num_downloads; i++) {
+        GX2DDownload *d = &cb->downloads[i];
+        Uint8 *dst = (Uint8 *)d->tb->data + d->tb_offset;
+        if (d->is_buffer) {
+            DCInvalidateRange((void *)d->src_buf, d->size);
+            SDL_memcpy(dst, d->src_buf, d->size);
+            continue;
+        }
+        DCInvalidateRange(d->staging_img, d->staging->imageSize);
+        Uint32 src_pitch = d->staging->pitch * d->bpp;
+        const Uint8 *src = (const Uint8 *)d->staging_img + (size_t)d->oy * src_pitch + (size_t)d->ox * d->bpp;
+        Uint32 dst_pitch = d->row_pixels * d->bpp;
+        Uint32 row_bytes = d->w * d->bpp;
+        for (Uint32 y = 0; y < d->h; y++) {
+            Uint8 *drow = dst + (size_t)y * dst_pitch;
+            SDL_memcpy(drow, src + (size_t)y * src_pitch, row_bytes);
+            if (d->bytes_swap == 2) {
+                for (Uint32 k = 0; k + 1 < row_bytes; k += 2) {
+                    Uint8 t = drow[k];
+                    drow[k] = drow[k + 1];
+                    drow[k + 1] = t;
+                }
+            } else if (d->bytes_swap == 4) {
+                for (Uint32 k = 0; k + 3 < row_bytes; k += 4) {
+                    Uint8 a = drow[k], b = drow[k + 1];
+                    drow[k] = drow[k + 3];
+                    drow[k + 1] = drow[k + 2];
+                    drow[k + 2] = b;
+                    drow[k + 3] = a;
+                }
+            }
+        }
+        GX2D_Free(d->staging_img);
+        SDL_free(d->staging);
+    }
+    cb->num_downloads = 0;
+}
+
+/* ---------- support queries ---------- */
+
+static bool GX2D_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTextureFormat format,
+                                       SDL_GPUTextureType type, SDL_GPUTextureUsageFlags usage)
+{
+    (void)driverData;
+    GX2SurfaceFormat f;
+    bool depth, comp, srgb;
+    Uint32 bpp;
+    int sw;
+    uint32_t cm;
+    if (!GX2D_FormatInfo(format, &f, &depth, &bpp, &comp, &sw, &cm, &srgb)) {
+        return false;
+    }
+    if (depth && (usage & ~(SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))) {
+        return false;
+    }
+    if ((usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) && (comp || depth || cm != GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A))) {
+        return false;   /* no write swizzle: only formats in RGBA order */
+    }
+    if (usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
+                 SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
+        return false;
+    }
+    (void)type;
+    return true;
+}
+
+static bool GX2D_SupportsSampleCount(SDL_GPURenderer *driverData, SDL_GPUTextureFormat format, SDL_GPUSampleCount c)
+{
+    (void)driverData;
+    (void)format;
+    return c == SDL_GPU_SAMPLECOUNT_1;   /* MSAA: not implemented yet */
+}
+
+/* ---------- compute and storage: not supported ---------- */
+
+static SDL_GPUComputePipeline *GX2D_CreateComputePipeline(SDL_GPURenderer *d, const SDL_GPUComputePipelineCreateInfo *c)
+{
+    (void)d;
+    (void)c;
+    GX2D_UNSUPPORTED_LOG("compute shaders (the Wii U has no compute in GX2)");
+    return NULL;
+}
+
+static void GX2D_ReleaseComputePipeline(SDL_GPURenderer *d, SDL_GPUComputePipeline *p)
+{
+    (void)d;
+    (void)p;
+}
+
+static void GX2D_BeginComputePass(SDL_GPUCommandBuffer *cb, const SDL_GPUStorageTextureReadWriteBinding *a, Uint32 na,
+                                  const SDL_GPUStorageBufferReadWriteBinding *b, Uint32 nb)
+{
+    (void)cb; (void)a; (void)na; (void)b; (void)nb;
+    GX2D_UNSUPPORTED_LOG("compute pass");
+}
+
+static void GX2D_BindComputePipeline(SDL_GPUCommandBuffer *cb, SDL_GPUComputePipeline *p)
+{
+    (void)cb; (void)p;
+    GX2D_UNSUPPORTED_LOG("compute");
+}
+
+static void GX2D_BindComputeSamplers(SDL_GPUCommandBuffer *cb, Uint32 s, const SDL_GPUTextureSamplerBinding *b, Uint32 n)
+{
+    (void)cb; (void)s; (void)b; (void)n;
+    GX2D_UNSUPPORTED_LOG("compute");
+}
+
+static void GX2D_BindComputeStorageTextures(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUTexture *const *t, Uint32 n)
+{
+    (void)cb; (void)s; (void)t; (void)n;
+    GX2D_UNSUPPORTED_LOG("compute");
+}
+
+static void GX2D_BindComputeStorageBuffers(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUBuffer *const *b, Uint32 n)
+{
+    (void)cb; (void)s; (void)b; (void)n;
+    GX2D_UNSUPPORTED_LOG("compute");
+}
+
+static void GX2D_PushComputeUniformData(SDL_GPUCommandBuffer *cb, Uint32 s, const void *d, Uint32 l)
+{
+    (void)cb; (void)s; (void)d; (void)l;
+    GX2D_UNSUPPORTED_LOG("compute");
+}
+
+static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *cb, Uint32 x, Uint32 y, Uint32 z)
+{
+    (void)cb; (void)x; (void)y; (void)z;
+    GX2D_UNSUPPORTED_LOG("compute");
+}
+
+static void GX2D_DispatchComputeIndirect(SDL_GPUCommandBuffer *cb, SDL_GPUBuffer *b, Uint32 o)
+{
+    (void)cb; (void)b; (void)o;
+    GX2D_UNSUPPORTED_LOG("compute");
+}
+
+static void GX2D_EndComputePass(SDL_GPUCommandBuffer *cb)
+{
+    (void)cb;
+}
+
+static void GX2D_BindVertexStorageTextures(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUTexture *const *t, Uint32 n)
+{
+    (void)cb; (void)s; (void)t; (void)n;
+    GX2D_UNSUPPORTED_LOG("storage textures");
+}
+
+static void GX2D_BindVertexStorageBuffers(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUBuffer *const *b, Uint32 n)
+{
+    (void)cb; (void)s; (void)b; (void)n;
+    GX2D_UNSUPPORTED_LOG("storage buffers");
+}
+
+static void GX2D_BindFragmentStorageTextures(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUTexture *const *t, Uint32 n)
+{
+    (void)cb; (void)s; (void)t; (void)n;
+    GX2D_UNSUPPORTED_LOG("storage textures");
+}
+
+static void GX2D_BindFragmentStorageBuffers(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUBuffer *const *b, Uint32 n)
+{
+    (void)cb; (void)s; (void)b; (void)n;
+    GX2D_UNSUPPORTED_LOG("storage buffers");
+}
+
+static void GX2D_DrawPrimitivesIndirect(SDL_GPUCommandBuffer *cb, SDL_GPUBuffer *b, Uint32 o, Uint32 n)
+{
+    (void)cb; (void)b; (void)o; (void)n;
+    GX2D_UNSUPPORTED_LOG("indirect draw");
+}
+
+static void GX2D_DrawIndexedPrimitivesIndirect(SDL_GPUCommandBuffer *cb, SDL_GPUBuffer *b, Uint32 o, Uint32 n)
+{
+    (void)cb; (void)b; (void)o; (void)n;
+    GX2D_UNSUPPORTED_LOG("indexed indirect draw");
+}
+
+static void GX2D_InsertDebugLabel(SDL_GPUCommandBuffer *cb, const char *t)
+{
+    (void)cb; (void)t;
+}
+
+static void GX2D_PushDebugGroup(SDL_GPUCommandBuffer *cb, const char *t)
+{
+    (void)cb; (void)t;
+}
+
+static void GX2D_PopDebugGroup(SDL_GPUCommandBuffer *cb)
+{
+    (void)cb;
+}
+
+static void GX2D_SetBufferName(SDL_GPURenderer *d, SDL_GPUBuffer *b, const char *t)
+{
+    (void)d; (void)b; (void)t;
+}
+
+static void GX2D_SetTextureName(SDL_GPURenderer *d, SDL_GPUTexture *b, const char *t)
+{
+    (void)d; (void)b; (void)t;
+}
+
+/* CreateDevice goes last: ASSIGN_DRIVER needs to see all the functions. */
+static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, SDL_PropertiesID props)
+{
+    (void)prefer_low_power;
+    (void)props;
+    SDL_VideoDevice *vdev = SDL_GetVideoDevice();
+    if (!vdev || !vdev->internal) {
+        SDL_SetError("SDL_gpu/GX2: the Wii U video is not initialized (call SDL_Init(SDL_INIT_VIDEO) first)");
+        return NULL;
+    }
+    if (g_gx2d_vdata) {
+        SDL_SetError("SDL_gpu/GX2: only one GPU device can exist at a time (the GX2 context is shared)");
+        return NULL;
+    }
+    GX2DRenderer *r = (GX2DRenderer *)SDL_calloc(1, sizeof(*r));
+    SDL_GPUDevice *result = (SDL_GPUDevice *)SDL_calloc(1, sizeof(*result));
+    if (!r || !result) {
+        SDL_free(r);
+        SDL_free(result);
+        return NULL;
+    }
+    r->vdev = vdev;
+    r->vdata = (SDL_VideoData *)vdev->internal;
+    g_gx2d_vdata = r->vdata;
+    r->ubo_region_size = GX2D_UboRegionSize();
+    SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "GX2 uniform ring: %d x %u KiB", GX2D_UBO_REGIONS, (unsigned)(r->ubo_region_size / 1024));
+    r->frames_in_flight = 2;
+    r->point_size = 1.0f;
+    r->ubo_ring = GX2D_Alloc(GX2D_UBO_REGIONS * r->ubo_region_size, GX2_UNIFORM_BLOCK_ALIGNMENT);
+    if (!r->ubo_ring) {
+        SDL_SetError("SDL_gpu/GX2: out of memory for the uniform ring buffer");
+        g_gx2d_vdata = NULL;
+        SDL_free(r);
+        SDL_free(result);
+        return NULL;
+    }
+    GX2D_RingInvalidateRegion(r);
+    for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
+        r->cmdbufs[i].r = r;
+    }
+    const char *mem = SDL_GetHint("SDL_GPU_GX2_RT_MEMORY");   /* "mem1" | "mem2" | NULL = auto */
+    r->mem1_policy = (mem && SDL_strcasecmp(mem, "mem1") == 0) ? 1 : (mem && SDL_strcasecmp(mem, "mem2") == 0) ? 2 : 0;
+
+    r->props = SDL_CreateProperties();
+    SDL_SetStringProperty(r->props, SDL_PROP_GPU_DEVICE_NAME_STRING, "Wii U GX2 (Latte)");
+    SDL_SetStringProperty(r->props, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, "SDL_gpu GX2");
+    SDL_SetStringProperty(r->props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "SDL GX2 backend (src/gpu/gx2)");
+
+    ASSIGN_DRIVER(GX2D)
+    result->driverData = (SDL_GPURenderer *)r;
+    result->shader_formats = SDL_GPU_SHADERFORMAT_PRIVATE;   /* .gsh (GFD) from CafeGLSL */
+    result->debug_mode = debug_mode;
+    result->default_enable_depth_clip = true;
+    result->validate_feature_depth_clamp_disabled = true;    /* GX2 has no separate "depth clamp" */
+    result->validate_feature_anisotropy_disabled = false;
+    result->max_viewport_width = 8192;
+    result->max_viewport_height = 8192;
+
+    if (WIIU_AddForegroundListener(GX2D_ForegroundListener, r)) {
+        r->listener_added = true;
+    }
+    return result;
+}
+
+SDL_GPUBootstrap GX2Driver = {
+    "gx2",
+    GX2D_PrepareDriver,
+    GX2D_CreateDevice
+};
