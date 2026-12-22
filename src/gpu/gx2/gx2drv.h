@@ -32,7 +32,9 @@
 
 #include <coreinit/memdefaultheap.h>
 #include <coreinit/cache.h>
+#include <coreinit/memorymap.h>
 #include <coreinit/time.h>
+#include <gx2/displaylist.h>
 #include <gx2/draw.h>
 #include <gx2/event.h>
 #include <gx2/mem.h>
@@ -53,6 +55,7 @@
 #define GX2D_MAX_STAGE_UBO   MAX_UNIFORM_BUFFERS_PER_STAGE
 #define GX2D_MAX_SAMPLERS    MAX_TEXTURE_SAMPLERS_PER_STAGE
 #define GX2D_UBO_REGIONS     3
+#define GX2D_MAX_STORAGE     8   /* storage buffers or textures per stage; they share the 16-entry resource bank with the samplers */
 #define GX2D_MAX_CMDBUFS     8
 #define GX2D_MAX_WINDOWS     2
 
@@ -152,6 +155,7 @@ typedef struct GX2DShader
     GX2PixelShader *ps;
     void *program;
     Uint32 num_samplers, num_uniform_buffers;
+    Uint32 num_storage_textures, num_storage_buffers;
     Uint32 refs;               /* 1 for the owner (SDL_GPUShader) + 1 per pipeline that uses it */
 } GX2DShader;
 
@@ -216,6 +220,9 @@ struct GX2DCommandBuffer
     SDL_GPUIndexElementSize isize;
     SDL_GPUTextureSamplerBinding vsamp[GX2D_MAX_SAMPLERS], fsamp[GX2D_MAX_SAMPLERS];
     bool vsamp_dirty, fsamp_dirty;
+    GX2DBuffer *vsbuf[GX2D_MAX_STORAGE], *fsbuf[GX2D_MAX_STORAGE];     /* read-only storage buffers, by SDL slot */
+    GX2DTexture *vstex[GX2D_MAX_STORAGE], *fstex[GX2D_MAX_STORAGE];    /* read-only storage textures, by SDL slot */
+    bool vstorage_dirty, fstorage_dirty;
     GX2DUniformSlot vubo[GX2D_MAX_STAGE_UBO], fubo[GX2D_MAX_STAGE_UBO];
     Uint32 rt_w, rt_h;
     Uint32 present_mask;               /* windows whose swapchain was acquired in this cb */
@@ -276,6 +283,7 @@ struct GX2DRenderer
     Uint32 ubo_region_size;     /* bytes per uniform ring region (hint SDL_GPU_GX2_UBO_RING_KB) */
     int mem1_policy;            /* 0 auto, 1 force MEM1, 2 force MEM2 (hint SDL_GPU_GX2_RT_MEMORY) */
     float point_size;
+    GX2Sampler storage_sampler;   /* point + clamp: storage textures are read with texelFetch, but a fetch still needs a sampler */
     SDL_GPUShader *blit_vs[4], *blit_fs[4];   /* internal Blit/GenerateMipmaps shaders per source type: 2D, array, 3D, cube (created lazily) */
     SDL_GPUGraphicsPipeline *blit_pipe[4];
 };

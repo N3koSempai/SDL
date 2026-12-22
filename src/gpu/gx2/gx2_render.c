@@ -305,6 +305,11 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     cb->vsamp_dirty = cb->fsamp_dirty = true;
     SDL_zero(cb->vsamp);
     SDL_zero(cb->fsamp);
+    cb->vstorage_dirty = cb->fstorage_dirty = true;
+    SDL_zero(cb->vsbuf);
+    SDL_zero(cb->fsbuf);
+    SDL_zero(cb->vstex);
+    SDL_zero(cb->fstex);
 
     /* 1) clean context BEFORE the clears (the previous one may have freed buffers still bound), then the clears:
      *    GX2ClearColor/ClearDepthStencil dirty the context, so it is restored afterwards and everything is bound again */
@@ -402,6 +407,7 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
         cb->fubo[i].dirty = cb->fubo[i].ptr != NULL;
     }
     cb->vsamp_dirty = cb->fsamp_dirty = true;
+    cb->vstorage_dirty = cb->fstorage_dirty = true;
 
     GX2SetFetchShader(&p->fetch);
     GX2SetVertexShader(p->vs->vs);
@@ -558,6 +564,100 @@ static void GX2D_BindFragmentSamplers(SDL_GPUCommandBuffer *commandBuffer, Uint3
     cb->fsamp_dirty = true;
 }
 
+/* ---------- storage (read-only) ----------
+ * SDL_gpu numbers the resources of a shader stage as: samplers, then storage textures, then storage buffers (the GLSL binding).
+ * The GPU keeps all of them in one bank of 16 resources per stage, so the SDL binding is also the resource index.
+ * A storage texture is an ordinary texture (read with texelFetch). A storage buffer is a "valid buffer" resource that the shader
+ * reads with a native fetch; GX2 has no call to write that descriptor, so it is sent as a raw SET_RESOURCE packet. */
+
+static void GX2D_BindVertexStorageTextures(SDL_GPUCommandBuffer *commandBuffer, Uint32 first, SDL_GPUTexture *const *t, Uint32 n)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < n && first + i < GX2D_MAX_STORAGE; i++) {
+        cb->vstex[first + i] = (GX2DTexture *)t[i];
+    }
+    cb->vstorage_dirty = true;
+}
+
+static void GX2D_BindFragmentStorageTextures(SDL_GPUCommandBuffer *commandBuffer, Uint32 first, SDL_GPUTexture *const *t, Uint32 n)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < n && first + i < GX2D_MAX_STORAGE; i++) {
+        cb->fstex[first + i] = (GX2DTexture *)t[i];
+    }
+    cb->fstorage_dirty = true;
+}
+
+static void GX2D_BindVertexStorageBuffers(SDL_GPUCommandBuffer *commandBuffer, Uint32 first, SDL_GPUBuffer *const *b, Uint32 n)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < n && first + i < GX2D_MAX_STORAGE; i++) {
+        cb->vsbuf[first + i] = (GX2DBuffer *)b[i];
+        if (cb->vsbuf[first + i]) {
+            TouchBuffer(cb, cb->vsbuf[first + i]);
+        }
+    }
+    cb->vstorage_dirty = true;
+}
+
+static void GX2D_BindFragmentStorageBuffers(SDL_GPUCommandBuffer *commandBuffer, Uint32 first, SDL_GPUBuffer *const *b, Uint32 n)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < n && first + i < GX2D_MAX_STORAGE; i++) {
+        cb->fsbuf[first + i] = (GX2DBuffer *)b[i];
+        if (cb->fsbuf[first + i]) {
+            TouchBuffer(cb, cb->fsbuf[first + i]);
+        }
+    }
+    cb->fstorage_dirty = true;
+}
+
+/* Writes the descriptor of a read-only buffer into resource `unit` of the vertex or pixel stage.
+ * Layout (AMD R700 ISA, valid buffer): address, size - 1, {stride 4, 32-bit uint data, big-endian words}, request size 1, type "buffer". */
+static void EmitStorageBuffer(const GX2DBuffer *b, Uint32 unit, bool vertex)
+{
+    Uint32 size = b->size & ~3u;
+    if (!b->data || size == 0) {
+        return;
+    }
+    static __attribute__((aligned(64))) Uint32 packet[16];
+    packet[0] = 0xC0076D00u;                                  /* PM4 type 3, SET_RESOURCE, 1 + 7 words */
+    packet[1] = vertex ? 0x460u + 7u * unit : 7u * unit;      /* offset of the resource inside the bank */
+    packet[2] = OSEffectiveToPhysical((uint32_t)(uintptr_t)b->data);
+    packet[3] = size - 1u;
+    packet[4] = (4u << 8) | (13u << 20) | (1u << 26) | (2u << 30);   /* stride 4, FMT_32, NUM_FORMAT_INT, ENDIAN_8IN32 */
+    packet[5] = 1u;
+    packet[6] = 0;
+    packet[7] = 0;
+    packet[8] = 0xC0000000u;                                  /* TYPE = VALID_BUFFER */
+    DCFlushRange(packet, 36);
+    GX2CopyDisplayList(packet, 36);
+}
+
+static void ApplyStorage(GX2DCommandBuffer *cb, const GX2DShader *sh, bool vertex)
+{
+    GX2DBuffer *const *bufs = vertex ? cb->vsbuf : cb->fsbuf;
+    GX2DTexture *const *texs = vertex ? cb->vstex : cb->fstex;
+    Uint32 unit = sh->num_samplers;
+    for (Uint32 k = 0; k < sh->num_storage_textures; k++, unit++) {
+        const GX2DTexture *t = texs[k];
+        if (t && t->surface.image) {
+            if (vertex) {
+                GX2SetVertexTexture((GX2Texture *)&t->tex, unit);
+                GX2SetVertexSampler(&cb->r->storage_sampler, unit);
+            } else {
+                GX2SetPixelTexture((GX2Texture *)&t->tex, unit);
+                GX2SetPixelSampler(&cb->r->storage_sampler, unit);
+            }
+        }
+    }
+    for (Uint32 k = 0; k < sh->num_storage_buffers; k++, unit++) {
+        if (bufs[k]) {
+            EmitStorageBuffer(bufs[k], unit, vertex);
+        }
+    }
+}
+
 /* ---------- uniforms ---------- */
 
 static void PushUniform(GX2DCommandBuffer *cb, GX2DUniformSlot *slots, bool vertex, Uint32 slot, const void *data, Uint32 len)
@@ -662,6 +762,14 @@ static void ApplyDrawState(GX2DCommandBuffer *cb)
             GX2SetPixelUniformBlock(slot, cb->fubo[slot].size, cb->fubo[slot].ptr);
             cb->fubo[slot].dirty = false;
         }
+    }
+    if (cb->vstorage_dirty) {
+        ApplyStorage(cb, p->vs, true);
+        cb->vstorage_dirty = false;
+    }
+    if (cb->fstorage_dirty) {
+        ApplyStorage(cb, p->fs, false);
+        cb->fstorage_dirty = false;
     }
     if (cb->fsamp_dirty) {
         for (uint32_t k = 0; k < p->fs->ps->samplerVarCount; k++) {

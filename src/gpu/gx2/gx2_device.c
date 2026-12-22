@@ -612,8 +612,8 @@ static bool GX2D_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTextu
     if ((usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) && (comp || depth || cm != GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A))) {
         return false;   /* no write swizzle: only formats in RGBA order */
     }
-    if (usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
-                 SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
+    if (usage & (SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
+                 SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
         return false;
     }
     (void)type;
@@ -697,30 +697,6 @@ static void GX2D_EndComputePass(SDL_GPUCommandBuffer *cb)
     (void)cb;
 }
 
-static void GX2D_BindVertexStorageTextures(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUTexture *const *t, Uint32 n)
-{
-    (void)cb; (void)s; (void)t; (void)n;
-    GX2D_UNSUPPORTED_LOG("storage textures");
-}
-
-static void GX2D_BindVertexStorageBuffers(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUBuffer *const *b, Uint32 n)
-{
-    (void)cb; (void)s; (void)b; (void)n;
-    GX2D_UNSUPPORTED_LOG("storage buffers");
-}
-
-static void GX2D_BindFragmentStorageTextures(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUTexture *const *t, Uint32 n)
-{
-    (void)cb; (void)s; (void)t; (void)n;
-    GX2D_UNSUPPORTED_LOG("storage textures");
-}
-
-static void GX2D_BindFragmentStorageBuffers(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUBuffer *const *b, Uint32 n)
-{
-    (void)cb; (void)s; (void)b; (void)n;
-    GX2D_UNSUPPORTED_LOG("storage buffers");
-}
-
 static void GX2D_DrawPrimitivesIndirect(SDL_GPUCommandBuffer *cb, SDL_GPUBuffer *b, Uint32 o, Uint32 n)
 {
     (void)cb; (void)b; (void)o; (void)n;
@@ -786,6 +762,7 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "GX2 uniform ring: %d x %u KiB", GX2D_UBO_REGIONS, (unsigned)(r->ubo_region_size / 1024));
     r->frames_in_flight = 2;
     r->point_size = 1.0f;
+    GX2InitSampler(&r->storage_sampler, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_POINT);
     r->ubo_ring = GX2D_Alloc(GX2D_UBO_REGIONS * r->ubo_region_size, GX2_UNIFORM_BLOCK_ALIGNMENT);
     if (!r->ubo_ring) {
         SDL_SetError("SDL_gpu/GX2: out of memory for the uniform ring buffer");
