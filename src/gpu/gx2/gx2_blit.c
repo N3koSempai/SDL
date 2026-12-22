@@ -149,7 +149,7 @@ static bool BlitPass(GX2DCommandBuffer *cb, GX2DTexture *src, Uint32 src_mip, fl
     ct.store_op = SDL_GPU_STOREOP_STORE;
     GX2D_BeginRenderPass(c, &ct, 1, NULL);
     SDL_GPUViewport vp = {(float)dr->x, (float)dr->y, (float)dr->w, (float)dr->h, 0.0f, 1.0f};
-    GX2D_SetViewport(c, &vp);
+    GX2D_SetViewportRaw(c, &vp);
     GX2D_SetScissor(c, dr);
 
     /* 6 vertices (x y z u v) in the uniform ring (aligned memory, with its reuse protections already in place) */

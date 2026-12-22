@@ -368,7 +368,11 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     if (have_depth) {
         GX2SetDepthBuffer(&dbuf);
     }
-    GX2SetViewport(0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f);
+    if (cb->r->flip_viewport) {   /* see GX2D_SetViewport */
+        GX2SetViewport(0.0f, (float)h, (float)w, -(float)h, 0.0f, 1.0f);
+    } else {
+        GX2SetViewport(0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f);
+    }
     GX2SetScissor(0, 0, w, h);
     GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
     SetDefaultState(cb);
@@ -456,10 +460,22 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
     GX2SetBlendConstantColor(cb->blend_const[0], cb->blend_const[1], cb->blend_const[2], cb->blend_const[3]);
 }
 
-static void GX2D_SetViewport(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUViewport *v)
+/* Viewport without any flip: for the driver's own shaders (blit), which were converted for GX2's native +Y-down-in-shader layout. */
+static void GX2D_SetViewportRaw(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUViewport *v)
 {
     (void)commandBuffer;
     GX2SetViewport(v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
+}
+
+/* SDL_gpu's NDC has +Y up and its viewport origin is the top-left corner. Shaders converted by wiiu-shaderc are mirrored in Y
+ * (--flip-vert-y), so the viewport is mirrored back here, as SDL's Vulkan backend does with a negative height. */
+static void GX2D_SetViewport(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUViewport *v)
+{
+    if (((GX2DCommandBuffer *)commandBuffer)->r->flip_viewport) {
+        GX2SetViewport(v->x, v->y + v->h, v->w, -v->h, v->min_depth, v->max_depth);
+    } else {
+        GX2SetViewport(v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
+    }
 }
 
 static void GX2D_SetScissor(SDL_GPUCommandBuffer *commandBuffer, const SDL_Rect *s)

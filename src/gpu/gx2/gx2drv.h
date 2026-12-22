@@ -262,6 +262,7 @@ struct GX2DRenderer
     void *ubo_ring;
     Uint32 ubo_region, ubo_off;
     int ubo_mode;   /* 0 = GX2Invalidate per push (for Cemu), 1 = per region, 2 = per region + DCZeroRange (default). Hint SDL_GPU_GX2_UBO_INVALIDATE = perpush|region|region_dcz */
+    bool flip_viewport;   /* hint SDL_GPU_GX2_FLIP_VIEWPORT (default 1): mirror the viewport so SDL_gpu's NDC +Y is up; 0 = the older layout (+Y down) */
     bool ubo_perpush_inval;   /* hint SDL_GPU_GX2_UBO_INVALIDATE: "region" = invalidate once per region; other/absent = GX2Invalidate on every push */
     OSTime ubo_ts[GX2D_UBO_REGIONS];
 

@@ -339,6 +339,7 @@ static SDL_GPUCommandBuffer *GX2D_AcquireCommandBuffer(SDL_GPURenderer *driverDa
             GX2D_RingInvalidateRegion(r);   /* back to per-region mode: invalidate what was already used */
         }
         r->ubo_perpush_inval = perpush;
+        r->flip_viewport = SDL_GetHintBoolean("SDL_GPU_GX2_FLIP_VIEWPORT", true);
         r->ubo_mode = perpush ? 0 : (m && SDL_strcmp(m, "region") == 0 ? 1 : 2);
     }
     for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
