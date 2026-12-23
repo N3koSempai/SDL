@@ -373,7 +373,7 @@ dep_option(SDL_RENDER_D3D11        "Enable the Direct3D 11 render driver" ON "SD
 dep_option(SDL_RENDER_D3D12        "Enable the Direct3D 12 render driver" ON "SDL_RENDER;SDL_DIRECTX" OFF)
 dep_option(SDL_RENDER_METAL        "Enable the Metal render driver" ON "SDL_RENDER;APPLE" OFF)
 if(WIIU)
-  # no GX2 render shaders yet: off by default, but it can be enabled explicitly
+  # off by default (the render driver is optional); enable with -DSDL_RENDER_GPU=ON to run SDL_Renderer on the GX2 SDL_gpu backend
   set(SDL_RENDER_GPU_DEFAULT OFF)
 else()
   set(SDL_RENDER_GPU_DEFAULT ON)
@@ -3671,6 +3671,11 @@ if(SDL_GPU)
   if(SDL_RENDER_GPU AND HAVE_SDL_GPU)
     set(SDL_VIDEO_RENDER_GPU 1)
     set(HAVE_RENDER_GPU TRUE)
+    if(WIIU)
+      # The GX2 backend only accepts precompiled .gsh shaders (SDL_GPU_SHADERFORMAT_PRIVATE). Define SDL_GPU_PRIVATE only for the
+      # render driver's shader table: defined globally it would make SDL_gpu.c reference an external PrivateGPUDriver.
+      set_source_files_properties("${SDL3_SOURCE_DIR}/src/render/gpu/SDL_shaders_gpu.c" PROPERTIES COMPILE_DEFINITIONS SDL_GPU_PRIVATE=1)
+    endif()
   endif()
 endif()
 
