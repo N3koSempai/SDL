@@ -221,15 +221,17 @@ bool near_px(const Uint8 *img, Uint32 w, int x, int y, int r, int g, int b, int 
     return SDL_abs(pr - r) <= tol && SDL_abs(pg - g) <= tol && SDL_abs(pb - b) <= tol;
 }
 
+/* The scenes and the on-screen layout are written with +Y down. SDL_gpu's NDC has +Y up, so Y is negated here.
+   Scenes that test orientation push an identity matrix instead (push_identity in scenes.c). */
 void mat_trs(float *m, float tx, float ty, float sx, float sy)
 {
     SDL_memset(m, 0, 16 * sizeof(float));
     m[0] = sx;
-    m[5] = sy;
+    m[5] = -sy;
     m[10] = 1.0f;
     m[15] = 1.0f;
     m[12] = tx;
-    m[13] = ty;
+    m[13] = -ty;
 }
 
 SDL_GPUGraphicsPipeline *mk_pipe(const PipeCfg *c)
