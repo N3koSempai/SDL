@@ -526,9 +526,25 @@ static void GX2D_ReleaseSampler(SDL_GPURenderer *driverData, SDL_GPUSampler *sam
 
 /* ---------- shaders (.gsh = CafeGLSL's GFD) ---------- */
 
+/* The driver places storage textures and buffers right after the samplers (SDL_gpu's binding order). A sampler variable
+ * beyond the declared samplers and storage textures means the shader does not follow it, and it would read the wrong slot.
+ * (Storage buffer bindings are not listed in the .gsh, so they cannot be checked.) */
+static void FreeShader(GX2DRenderer *r, void *p);
+
+static bool CheckSamplerLocations(const GX2SamplerVar *vars, uint32_t count, const SDL_GPUShaderCreateInfo *ci)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        if (vars[i].location >= ci->num_samplers + ci->num_storage_textures) {
+            SDL_SetError("SDL_gpu/GX2: sampler '%s' is at binding %u, but the shader declares %u samplers and %u storage textures",
+                         vars[i].name, (unsigned)vars[i].location, (unsigned)ci->num_samplers, (unsigned)ci->num_storage_textures);
+            return false;
+        }
+    }
+    return true;
+}
+
 static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_GPUShaderCreateInfo *ci)
 {
-    (void)driverData;
     if (ci->format != SDL_GPU_SHADERFORMAT_PRIVATE) {
         SDL_SetError("SDL_gpu/GX2: the shader format must be SDL_GPU_SHADERFORMAT_PRIVATE (.gsh from CafeGLSL)");
         return NULL;
@@ -540,6 +556,10 @@ static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_G
     }
     if (ci->stage != SDL_GPU_SHADERSTAGE_VERTEX && ci->stage != SDL_GPU_SHADERSTAGE_FRAGMENT) {
         SDL_SetError("SDL_gpu/GX2: invalid shader stage");
+        return NULL;
+    }
+    if ((ci->num_storage_textures || ci->num_storage_buffers) && !GX2D_EnsureNullResources((GX2DRenderer *)driverData)) {
+        SDL_SetError("SDL_gpu/GX2: out of memory for the null storage resources");
         return NULL;
     }
     GX2DShader *sh = (GX2DShader *)SDL_calloc(1, sizeof(*sh));
@@ -583,6 +603,10 @@ static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_G
                         (unsigned)sh->vs->uniformBlockCount, (unsigned)sh->vs->samplerVarCount, (unsigned)ci->num_uniform_buffers,
                         (unsigned)ci->num_samplers);
         }
+        if (!CheckSamplerLocations(sh->vs->samplerVars, sh->vs->samplerVarCount, ci)) {
+            FreeShader(NULL, sh);
+            return NULL;
+        }
     } else {
         if (GFDGetPixelShaderCount(file) < 1) {
             SDL_SetError("SDL_gpu/GX2: the .gsh does not contain a pixel shader");
@@ -613,6 +637,10 @@ static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_G
             SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: the pixel shader has %u blocks/%u samplers but %u/%u were declared (tolerated)",
                         (unsigned)sh->ps->uniformBlockCount, (unsigned)sh->ps->samplerVarCount, (unsigned)ci->num_uniform_buffers,
                         (unsigned)ci->num_samplers);
+        }
+        if (!CheckSamplerLocations(sh->ps->samplerVars, sh->ps->samplerVarCount, ci)) {
+            FreeShader(NULL, sh);
+            return NULL;
         }
     }
     sh->refs = 1;

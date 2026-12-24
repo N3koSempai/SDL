@@ -614,16 +614,12 @@ static void GX2D_BindFragmentStorageBuffers(SDL_GPUCommandBuffer *commandBuffer,
 
 /* Writes the descriptor of a read-only buffer into resource `unit` of the vertex or pixel stage.
  * Layout (AMD R700 ISA, valid buffer): address, size - 1, {stride 4, 32-bit uint data, big-endian words}, request size 1, type "buffer". */
-static void EmitStorageBuffer(const GX2DBuffer *b, Uint32 unit, bool vertex)
+static void EmitStorageBuffer(const void *data, Uint32 size, Uint32 unit, bool vertex)
 {
-    Uint32 size = b->size & ~3u;
-    if (!b->data || size == 0) {
-        return;
-    }
     static __attribute__((aligned(64))) Uint32 packet[16];
     packet[0] = 0xC0076D00u;                                  /* PM4 type 3, SET_RESOURCE, 1 + 7 words */
     packet[1] = vertex ? 0x460u + 7u * unit : 7u * unit;      /* offset of the resource inside the bank */
-    packet[2] = OSEffectiveToPhysical((uint32_t)(uintptr_t)b->data);
+    packet[2] = OSEffectiveToPhysical((uint32_t)(uintptr_t)data);
     packet[3] = size - 1u;
     packet[4] = (4u << 8) | (13u << 20) | (1u << 26) | (2u << 30);   /* stride 4, FMT_32, NUM_FORMAT_INT, ENDIAN_8IN32 */
     packet[5] = 1u;
@@ -634,26 +630,44 @@ static void EmitStorageBuffer(const GX2DBuffer *b, Uint32 unit, bool vertex)
     GX2CopyDisplayList(packet, 36);
 }
 
+static void WarnUnboundStorage(GX2DRenderer *r)
+{
+    if (!r->warned_unbound_storage) {
+        r->warned_unbound_storage = true;
+        SDL_SetError("SDL_gpu/GX2: a shader declares a storage resource with nothing valid bound to it: it reads zeros");
+        SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", SDL_GetError());
+    }
+}
+
+/* Every declared slot gets a descriptor, so that none keeps the one of an earlier draw. */
 static void ApplyStorage(GX2DCommandBuffer *cb, const GX2DShader *sh, bool vertex)
 {
+    GX2DRenderer *r = cb->r;
     GX2DBuffer *const *bufs = vertex ? cb->vsbuf : cb->fsbuf;
     GX2DTexture *const *texs = vertex ? cb->vstex : cb->fstex;
     Uint32 unit = sh->num_samplers;
     for (Uint32 k = 0; k < sh->num_storage_textures; k++, unit++) {
-        const GX2DTexture *t = texs[k];
-        if (t && t->surface.image) {
-            if (vertex) {
-                GX2SetVertexTexture((GX2Texture *)&t->tex, unit);
-                GX2SetVertexSampler(&cb->r->storage_sampler, unit);
-            } else {
-                GX2SetPixelTexture((GX2Texture *)&t->tex, unit);
-                GX2SetPixelSampler(&cb->r->storage_sampler, unit);
-            }
+        const GX2Texture *tex = &r->null_texture;
+        if (texs[k] && texs[k]->surface.image) {
+            tex = &texs[k]->tex;
+        } else {
+            WarnUnboundStorage(r);
+        }
+        if (vertex) {
+            GX2SetVertexTexture((GX2Texture *)tex, unit);
+            GX2SetVertexSampler(&r->storage_sampler, unit);
+        } else {
+            GX2SetPixelTexture((GX2Texture *)tex, unit);
+            GX2SetPixelSampler(&r->storage_sampler, unit);
         }
     }
     for (Uint32 k = 0; k < sh->num_storage_buffers; k++, unit++) {
-        if (bufs[k]) {
-            EmitStorageBuffer(bufs[k], unit, vertex);
+        const GX2DBuffer *b = bufs[k];
+        if (b && b->data && (b->size & ~3u) != 0) {
+            EmitStorageBuffer(b->data, b->size & ~3u, unit, vertex);
+        } else {
+            WarnUnboundStorage(r);
+            EmitStorageBuffer(r->null_buffer, GX2D_NULL_BUFFER_SIZE, unit, vertex);
         }
     }
 }
@@ -774,7 +788,7 @@ static void ApplyDrawState(GX2DCommandBuffer *cb)
     if (cb->fsamp_dirty) {
         for (uint32_t k = 0; k < p->fs->ps->samplerVarCount; k++) {
             uint32_t loc = p->fs->ps->samplerVars[k].location;
-            if (loc >= GX2D_MAX_SAMPLERS) {
+            if (loc >= p->fs->num_samplers) {   /* a storage texture: ApplyStorage() set it */
                 continue;
             }
             GX2DTexture *t = (GX2DTexture *)cb->fsamp[loc].texture;
@@ -789,7 +803,7 @@ static void ApplyDrawState(GX2DCommandBuffer *cb)
     if (cb->vsamp_dirty) {
         for (uint32_t k = 0; k < p->vs->vs->samplerVarCount; k++) {
             uint32_t loc = p->vs->vs->samplerVars[k].location;
-            if (loc >= GX2D_MAX_SAMPLERS) {
+            if (loc >= p->vs->num_samplers) {   /* a storage texture: ApplyStorage() set it */
                 continue;
             }
             GX2DTexture *t = (GX2DTexture *)cb->vsamp[loc].texture;

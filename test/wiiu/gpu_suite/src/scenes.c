@@ -1764,6 +1764,18 @@ static void sc_errors(void)
     SDL_GPUBuffer *b = SDL_CreateGPUBuffer(S.dev, &bi);
     expect_error("STORAGE BUFFER", b == NULL);
 
+    SDL_GPUShaderCreateInfo si;
+    SDL_zero(si);
+    si.format = SDL_GPU_SHADERFORMAT_PRIVATE;
+    si.code = tex_gsh;
+    si.code_size = tex_gsh_len;
+    si.entrypoint = "main";
+    si.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    si.num_samplers = 0;   /* the shader has one, at binding 0 */
+    SDL_ClearError();
+    SDL_GPUShader *sh = SDL_CreateGPUShader(S.dev, &si);
+    expect_error("UNDECLARED SAMPLER", sh == NULL);
+
     begin_test("ERR BC7 FORMAT NOT SUPPORTED");
     CK(!SDL_GPUTextureSupportsFormat(S.dev, SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER),
        "BC7 must not be advertised as supported");

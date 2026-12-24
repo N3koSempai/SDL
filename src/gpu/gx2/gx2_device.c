@@ -150,6 +150,49 @@ void GX2D_RingReset(GX2DRenderer *r)
     GX2D_RingInvalidateRegion(r);
 }
 
+/* ---------- stand-ins for unbound storage resources ---------- */
+
+static void FreeNullResources(GX2DRenderer *r)
+{
+    GX2D_Free(r->null_buffer);
+    GX2D_Free(r->null_texture.surface.image);
+}
+
+/* A descriptor that is not rewritten keeps pointing at whatever was bound before, possibly freed memory: these
+ * zero-filled resources are written instead. They are created with the first shader that declares storage. */
+bool GX2D_EnsureNullResources(GX2DRenderer *r)
+{
+    if (r->null_buffer && r->null_texture.surface.image) {
+        return true;
+    }
+    r->null_buffer = GX2D_Alloc(GX2D_NULL_BUFFER_SIZE, GX2_UNIFORM_BLOCK_ALIGNMENT);
+    GX2Texture *t = &r->null_texture;
+    t->surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    t->surface.width = t->surface.height = t->surface.depth = t->surface.mipLevels = 1;
+    t->surface.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+    t->surface.use = GX2_SURFACE_USE_TEXTURE;
+    t->surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+    GX2CalcSurfaceSizeAndAlignment(&t->surface);
+    t->surface.image = GX2D_Alloc(t->surface.imageSize, t->surface.alignment);
+    if (!r->null_buffer || !t->surface.image) {
+        FreeNullResources(r);
+        r->null_buffer = NULL;
+        t->surface.image = NULL;
+        return false;
+    }
+    SDL_memset(r->null_buffer, 0, GX2D_NULL_BUFFER_SIZE);
+    SDL_memset(t->surface.image, 0, t->surface.imageSize);
+    DCFlushRange(r->null_buffer, GX2D_NULL_BUFFER_SIZE);
+    DCFlushRange(t->surface.image, t->surface.imageSize);
+    GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, r->null_buffer, GX2D_NULL_BUFFER_SIZE);
+    GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, t->surface.image, t->surface.imageSize);
+    t->viewNumMips = 1;
+    t->viewNumSlices = 1;
+    t->compMap = 0x00010203;   /* RGBA */
+    GX2InitTextureRegs(t);
+    return true;
+}
+
 /* ---------- device ---------- */
 
 static void GX2D_ForegroundListener(bool acquired, void *userdata)
@@ -180,6 +223,7 @@ static void GX2D_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(r->windows[i].swap);
     }
     GX2D_Free(r->ubo_ring);
+    FreeNullResources(r);
     SDL_free(r->deferred);
     for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
         SDL_free(r->cmdbufs[i].downloads);

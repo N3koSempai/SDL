@@ -55,6 +55,7 @@
 #define GX2D_MAX_STAGE_UBO   MAX_UNIFORM_BUFFERS_PER_STAGE
 #define GX2D_MAX_SAMPLERS    MAX_TEXTURE_SAMPLERS_PER_STAGE
 #define GX2D_UBO_REGIONS     3
+#define GX2D_NULL_BUFFER_SIZE 256   /* bytes of zeros bound in place of a missing storage buffer */
 #define GX2D_MAX_STORAGE     8   /* storage buffers or textures per stage; they share the 16-entry resource bank with the samplers */
 #define GX2D_MAX_CMDBUFS     8
 #define GX2D_MAX_WINDOWS     2
@@ -284,6 +285,9 @@ struct GX2DRenderer
     int mem1_policy;            /* 0 auto, 1 force MEM1, 2 force MEM2 (hint SDL_GPU_GX2_RT_MEMORY) */
     float point_size;
     GX2Sampler storage_sampler;   /* point + clamp: storage textures are read with texelFetch, but a fetch still needs a sampler */
+    void *null_buffer;            /* zeros: stands in for a declared storage buffer that has nothing valid bound */
+    GX2Texture null_texture;      /* 1x1 zeros: the same for storage textures */
+    bool warned_unbound_storage;
     SDL_GPUShader *blit_vs[4], *blit_fs[4];   /* internal Blit/GenerateMipmaps shaders per source type: 2D, array, 3D, cube (created lazily) */
     SDL_GPUGraphicsPipeline *blit_pipe[4];
 };
@@ -292,6 +296,7 @@ struct GX2DRenderer
 void GX2D_Defer(GX2DRenderer *r, void (*fn)(GX2DRenderer *, void *), void *arg);
 void GX2D_CollectDeferred(GX2DRenderer *r);
 void *GX2D_Alloc(Uint32 size, Uint32 align);
+bool GX2D_EnsureNullResources(GX2DRenderer *r);
 void GX2D_Free(void *p);
 void GX2D_RingReset(GX2DRenderer *r);
 void GX2D_WaitEpoch(GX2DRenderer *r, Uint32 epoch);
