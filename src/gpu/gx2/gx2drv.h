@@ -51,6 +51,7 @@
 #include <gx2/utils.h>
 #include <gx2/enum.h>
 #include <gfd.h>
+#include <malloc.h>
 
 #define GX2D_MAX_STAGE_UBO   MAX_UNIFORM_BUFFERS_PER_STAGE
 #define GX2D_MAX_SAMPLERS    MAX_TEXTURE_SAMPLERS_PER_STAGE
@@ -226,6 +227,11 @@ struct GX2DCommandBuffer
     bool vstorage_dirty, fstorage_dirty;
     GX2DUniformSlot vubo[GX2D_MAX_STAGE_UBO], fubo[GX2D_MAX_STAGE_UBO];
     Uint32 rt_w, rt_h;
+    /* targets of the open render pass, to bind them again if the foreground changes inside it */
+    GX2DTexture *pass_color[MAX_COLOR_TARGET_BINDINGS], *pass_depth;
+    GX2ColorBuffer pass_cbuf[MAX_COLOR_TARGET_BINDINGS];
+    GX2DepthBuffer pass_dbuf;
+    Uint32 pass_num_colors;
     Uint32 present_mask;               /* windows whose swapchain was acquired in this cb */
     SDL_GPUTexture *swap_tex[GX2D_MAX_WINDOWS];
     float blend_const[4];
@@ -264,7 +270,8 @@ struct GX2DRenderer
     GX2DWindow windows[GX2D_MAX_WINDOWS];
     Uint32 num_windows;
     GX2DCommandBuffer cmdbufs[GX2D_MAX_CMDBUFS];
-    GX2ContextState *ctx;       /* context used for all passes (the TV output's) */
+    GX2ContextState *ctx;       /* context state of the renderer: every pass runs in it, the video driver never touches it */
+    GX2DCommandBuffer *pass_cb; /* command buffer with an open render pass, or NULL */
 
     /* uniform ring (3 regions, one per frame in flight) */
     void *ubo_ring;
@@ -309,6 +316,7 @@ void GX2D_TextureTouched(GX2DCommandBuffer *cb, GX2DTexture *t);
 bool GX2D_FormatInfo(SDL_GPUTextureFormat f, GX2SurfaceFormat *out, bool *is_depth, Uint32 *bpp_or_blockbytes,
                      bool *compressed, int *bytes_swap, uint32_t *comp, bool *srgb);
 void GX2D_Mem1Lost(GX2DRenderer *r, bool acquired);
+void GX2D_RestorePass(GX2DRenderer *r);
 GX2DTexture *GX2D_WrapSwapchain(GX2DRenderer *r, WIIU_Output *out);
 
 #endif

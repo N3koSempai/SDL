@@ -198,6 +198,9 @@ bool GX2D_EnsureNullResources(GX2DRenderer *r)
 static void GX2D_ForegroundListener(bool acquired, void *userdata)
 {
     GX2D_Mem1Lost((GX2DRenderer *)userdata, acquired);
+    if (acquired) {
+        GX2D_RestorePass((GX2DRenderer *)userdata);
+    }
 }
 
 static bool GX2D_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
@@ -224,6 +227,12 @@ static void GX2D_DestroyDevice(SDL_GPUDevice *device)
     }
     GX2D_Free(r->ubo_ring);
     FreeNullResources(r);
+    /* leave our context state before freeing it: the GPU shadows into whichever is current */
+    if (r->vdata->outputs[WIIU_OUTPUT_TV].context) {
+        GX2SetContextState(r->vdata->outputs[WIIU_OUTPUT_TV].context);
+        GX2DrawDone();
+    }
+    free(r->ctx);
     SDL_free(r->deferred);
     for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
         SDL_free(r->cmdbufs[i].downloads);
@@ -815,6 +824,16 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
         SDL_free(result);
         return NULL;
     }
+    r->ctx = (GX2ContextState *)memalign(GX2_CONTEXT_STATE_ALIGNMENT, sizeof(GX2ContextState)); /* not SDL_memalign, as in the video driver */
+    if (!r->ctx) {
+        SDL_SetError("SDL_gpu/GX2: out of memory for the context state");
+        GX2D_Free(r->ubo_ring);
+        g_gx2d_vdata = NULL;
+        SDL_free(r);
+        SDL_free(result);
+        return NULL;
+    }
+    GX2SetupContextStateEx(r->ctx, TRUE);
     GX2D_RingInvalidateRegion(r);
     for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
         r->cmdbufs[i].r = r;

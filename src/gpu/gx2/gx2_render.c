@@ -294,7 +294,6 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     GX2DRenderer *r = cb->r;
-    WIIU_Output *tvout = &r->vdata->outputs[WIIU_OUTPUT_TV];
     GX2ColorBuffer cbufs[MAX_COLOR_TARGET_BINDINGS];
     GX2DepthBuffer dbuf;
     bool have_depth = false;
@@ -313,7 +312,7 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
 
     /* 1) clean context BEFORE the clears (the previous one may have freed buffers still bound), then the clears:
      *    GX2ClearColor/ClearDepthStencil dirty the context, so it is restored afterwards and everything is bound again */
-    GX2SetContextState(tvout->context);
+    GX2SetContextState(r->ctx);
     for (Uint32 i = 0; i < num_colors; i++) {
         GX2DTexture *t = (GX2DTexture *)colors[i].texture;
         if (!t || !t->surface.image) {
@@ -366,7 +365,7 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     }
 
     /* 2) clean context + buffers + default state */
-    GX2SetContextState(tvout->context);
+    GX2SetContextState(r->ctx);
     for (Uint32 i = 0; i < num_colors; i++) {
         GX2SetColorBuffer(&cbufs[i], (GX2RenderTarget)i);
     }
@@ -383,12 +382,66 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     SetDefaultState(cb);
     cb->rt_w = w;
     cb->rt_h = h;
+
+    for (Uint32 i = 0; i < num_colors; i++) {
+        cb->pass_color[i] = (GX2DTexture *)colors[i].texture;
+        cb->pass_cbuf[i] = cbufs[i];
+    }
+    cb->pass_num_colors = num_colors;
+    cb->pass_depth = have_depth ? (GX2DTexture *)ds->texture : NULL;
+    if (have_depth) {
+        cb->pass_dbuf = dbuf;
+    }
+    r->pass_cb = cb;
+}
+
+/* The foreground came back while a render pass was open (the application processed events inside it). The video
+ * driver has made its own context current; ours was shadowed by the GPU, so loading it brings the whole pass state
+ * back, including the SET_RESOURCE packets written by hand. Only what lived in MEM1 has a new address. */
+void GX2D_RestorePass(GX2DRenderer *r)
+{
+    GX2DCommandBuffer *cb = r->pass_cb;
+    if (!cb) {
+        return;
+    }
+    GX2SetContextState(r->ctx);
+    for (Uint32 i = 0; i < cb->pass_num_colors; i++) {
+        GX2DTexture *t = cb->pass_color[i];
+        if (t->is_swapchain) {   /* the video driver allocated a new color buffer: refresh the wrapper */
+            for (Uint32 k = 0; k < r->num_windows; k++) {
+                if (r->windows[k].swap == t) {
+                    t->surface = r->vdata->outputs[r->windows[k].output].color_buffer.surface;
+                }
+            }
+        }
+        if (t->surface.image) {
+            cb->pass_cbuf[i].surface.image = t->surface.image;
+            GX2InitColorBufferRegs(&cb->pass_cbuf[i]);
+            GX2SetColorBuffer(&cb->pass_cbuf[i], (GX2RenderTarget)i);
+        }
+    }
+    if (cb->pass_depth && cb->pass_depth->surface.image) {
+        cb->pass_dbuf.surface.image = cb->pass_depth->surface.image;
+        GX2InitDepthBufferRegs(&cb->pass_dbuf);
+        GX2SetDepthBuffer(&cb->pass_dbuf);
+    }
+    /* sampled textures may have lived in MEM1 too: emit them again with their current address */
+    cb->vsamp_dirty = cb->fsamp_dirty = true;
+    for (int i = 0; i < GX2D_MAX_STORAGE; i++) {
+        if (cb->vstex[i] && cb->vstex[i]->in_mem1) {
+            cb->vstorage_dirty = true;
+        }
+        if (cb->fstex[i] && cb->fstex[i]->in_mem1) {
+            cb->fstorage_dirty = true;
+        }
+    }
 }
 
 static void GX2D_EndRenderPass(SDL_GPUCommandBuffer *commandBuffer)
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     cb->pipeline = NULL;
+    cb->r->pass_cb = NULL;
 }
 
 static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUGraphicsPipeline *pipeline)
