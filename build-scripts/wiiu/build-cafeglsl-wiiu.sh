@@ -13,8 +13,11 @@ COMMIT="dcb241d15940a0a5019db89c26edde2cb71ac577"
 DIR="${CAFEGLSL_DIR:-$PWD/workspace/cafeglsl-wiiu}"
 mkdir -p "$DIR"
 DIR="$(cd "$DIR" && pwd)"
-[ -d "$DIR/repo/.git" ] || git clone --branch wiiu https://github.com/lousyphreak/CafeGLSL.git "$DIR/repo"
-git -C "$DIR/repo" fetch -q origin wiiu 2>/dev/null || true
+# Only the pinned commit is downloaded: it is a Mesa fork, and its whole history is very large.
+if ! git -C "$DIR/repo" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
+  git init -q "$DIR/repo"
+  git -C "$DIR/repo" fetch --progress --depth 1 https://github.com/lousyphreak/CafeGLSL.git "$COMMIT"
+fi
 git -C "$DIR/repo" checkout -q "$COMMIT"
 
 MESON_ARGS=(-Db_sanitize=none -Dtools=glsl -Dvulkan-drivers= -Dgallium-drivers=r600 -Db_lundef=false -Dglx=disabled -Degl=disabled -Dplatforms= -Dllvm=disabled --buildtype=release)
