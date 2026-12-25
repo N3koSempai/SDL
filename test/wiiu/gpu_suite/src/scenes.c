@@ -67,6 +67,13 @@ static void push_mvp(SDL_GPUCommandBuffer *cb, float tx, float ty, float sx, flo
     SDL_PushGPUVertexUniformData(cb, 0, m, sizeof(m));
 }
 
+/* Vertices reach the GPU untouched: plain SDL_gpu NDC, +Y up. */
+static void push_identity(SDL_GPUCommandBuffer *cb)
+{
+    float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    SDL_PushGPUVertexUniformData(cb, 0, m, sizeof(m));
+}
+
 static void push_tint(SDL_GPUCommandBuffer *cb, float r, float g, float b, float a)
 {
     float t[4] = {r, g, b, a};
@@ -91,8 +98,9 @@ static SDL_GPUGraphicsPipeline *col_pipe(void)
     return mk_pipe(&c);
 }
 
-/* Draws `n` Vtx vertices with the given pipeline, identity mvp and white tint; returns the downloaded render target. */
-static Uint8 *draw_basic(SDL_GPUGraphicsPipeline *pipe, SDL_GPUBuffer *vb, Uint32 nverts, SDL_GPUTexture **out_rt)
+/* Draws `n` Vtx vertices with the given pipeline and white tint; returns the downloaded render target.
+   `ndc`: the vertices are SDL_gpu NDC (+Y up); otherwise they are in the +Y down layout of the other scenes. */
+static Uint8 *draw_colored(SDL_GPUGraphicsPipeline *pipe, SDL_GPUBuffer *vb, Uint32 nverts, bool ndc, SDL_GPUTexture **out_rt)
 {
     SDL_GPUTexture *rt = mk_rt(RT_W, RT_H, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 0);
     if (!rt || !pipe || !vb) {
@@ -103,7 +111,11 @@ static Uint8 *draw_basic(SDL_GPUGraphicsPipeline *pipe, SDL_GPUBuffer *vb, Uint3
     SDL_BindGPUGraphicsPipeline(rp, pipe);
     SDL_GPUBufferBinding b = {vb, 0};
     SDL_BindGPUVertexBuffers(rp, 0, &b, 1);
-    push_mvp(cb, 0, 0, 1, 1);
+    if (ndc) {
+        push_identity(cb);
+    } else {
+        push_mvp(cb, 0, 0, 1, 1);
+    }
     push_tint(cb, 1, 1, 1, 1);
     SDL_DrawGPUPrimitives(rp, nverts, 1, 0, 0);
     SDL_EndGPURenderPass(rp);
@@ -112,6 +124,11 @@ static Uint8 *draw_basic(SDL_GPUGraphicsPipeline *pipe, SDL_GPUBuffer *vb, Uint3
         *out_rt = rt;
     }
     return download_rt(rt, RT_W, RT_H);
+}
+
+static Uint8 *draw_basic(SDL_GPUGraphicsPipeline *pipe, SDL_GPUBuffer *vb, Uint32 nverts, SDL_GPUTexture **out_rt)
+{
+    return draw_colored(pipe, vb, nverts, false, out_rt);
 }
 
 static bool dom(const Uint8 *img, int x, int y, char ch)
@@ -195,7 +212,7 @@ static void sc_triangle(void)
 
 static void quad_verts(Vtx *v, int base)
 {
-    /* TL red, TR green, BR blue, BL yellow (Vulkan convention: y=-1 is up) */
+    /* TL red, TR green, BR blue, BL yellow (+Y down layout: mat_trs negates Y, so y=-1 is the top) */
     v[base + 0] = (Vtx){-0.8f, -0.8f, 0.5f, 1, 0, 0, 1};
     v[base + 1] = (Vtx){0.8f, -0.8f, 0.5f, 0, 1, 0, 1};
     v[base + 2] = (Vtx){0.8f, 0.8f, 0.5f, 0, 0, 1, 1};
@@ -1189,20 +1206,20 @@ static void winding(const char *name, const char *hint, SDL_GPUCullMode cull, bo
     c.cull = cull;
     c.front = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     SDL_GPUGraphicsPipeline *p = mk_pipe(&c);
-    /* A (left): CCW as seen on screen (y points down); B (right): CW */
+    /* NDC with +Y up, as SDL_gpu defines it (identity mvp). A (left): counter-clockwise; B (right): clockwise */
     Vtx v[6] = {
-        {-0.5f, -0.6f, 0.5f, 1, 1, 1, 1}, {-0.9f, 0.6f, 0.5f, 1, 1, 1, 1}, {-0.1f, 0.6f, 0.5f, 1, 1, 1, 1},
-        {0.5f, -0.6f, 0.5f, 1, 1, 1, 1},  {0.9f, 0.6f, 0.5f, 1, 1, 1, 1},  {0.1f, 0.6f, 0.5f, 1, 1, 1, 1},
+        {-0.9f, -0.6f, 0.5f, 1, 1, 1, 1}, {-0.1f, -0.6f, 0.5f, 1, 1, 1, 1}, {-0.5f, 0.6f, 0.5f, 1, 1, 1, 1},
+        {0.1f, -0.6f, 0.5f, 1, 1, 1, 1},  {0.5f, 0.6f, 0.5f, 1, 1, 1, 1},   {0.9f, -0.6f, 0.5f, 1, 1, 1, 1},
     };
     SDL_GPUBuffer *vb = mk_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, v, sizeof(v));
     SDL_GPUTexture *rt = NULL;
-    Uint8 *img = draw_basic(p, vb, 6, &rt);
+    Uint8 *img = draw_colored(p, vb, 6, true, &rt);
     if (img) {
         bool a = !dom(img, 32, 90, 'k');
         bool b = !dom(img, 96, 90, 'k');
         if (a != expectA || b != expectB) {
-            fail("A(CCW on screen) %s, B(CW) %s; expected A %s, B %s", a ? "visible" : "hidden", b ? "visible" : "hidden",
-                 expectA ? "visible" : "oculto", expectB ? "visible" : "oculto");
+            fail("A(CCW) %s, B(CW) %s; expected A %s, B %s", a ? "visible" : "hidden", b ? "visible" : "hidden",
+                 expectA ? "visible" : "hidden", expectB ? "visible" : "hidden");
         }
         SDL_free(img);
     }
@@ -1267,6 +1284,68 @@ static void sc_viewport_scissor(void)
     S.cur->thumb = rt;
     SDL_ReleaseGPUBuffer(S.dev, vb);
     SDL_ReleaseGPUGraphicsPipeline(S.dev, p);
+}
+
+/* One color per NDC quadrant, identity mvp: catches a mirrored image, which the symmetric quad of S27 cannot.
+   Run with the default viewport of the pass and with an explicit one in the bottom-right quarter. */
+static void orientation(const char *name, bool explicit_vp)
+{
+    begin_test("%s", name);
+    SDL_GPUGraphicsPipeline *p = col_pipe();
+    Vtx v[24];
+    static const float q[4][5] = {   /* x0, y0 (NDC, +Y up), r, g, b */
+        {-1, 0, 1, 0, 0},    /* top-left: red */
+        {0, 0, 0, 1, 0},     /* top-right: green */
+        {-1, -1, 0, 0, 1},   /* bottom-left: blue */
+        {0, -1, 1, 1, 0},    /* bottom-right: yellow */
+    };
+    for (int i = 0; i < 4; i++) {
+        const float x0 = q[i][0], y0 = q[i][1], x1 = x0 + 1, y1 = y0 + 1;
+        const float c[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+        for (int k = 0; k < 6; k++) {
+            v[i * 6 + k] = (Vtx){c[k][0], c[k][1], 0.5f, q[i][2], q[i][3], q[i][4], 1};
+        }
+    }
+    SDL_GPUBuffer *vb = mk_buffer(SDL_GPU_BUFFERUSAGE_VERTEX, v, sizeof(v));
+    SDL_GPUTexture *rt = mk_rt(RT_W, RT_H, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 0);
+    if (!p || !vb || !rt) {
+        return;
+    }
+    SDL_GPUCommandBuffer *cb = SDL_AcquireGPUCommandBuffer(S.dev);
+    SDL_GPURenderPass *rp = begin_pass(cb, rt, 0, 0, 0, 1);
+    SDL_BindGPUGraphicsPipeline(rp, p);
+    SDL_GPUBufferBinding b = {vb, 0};
+    SDL_BindGPUVertexBuffers(rp, 0, &b, 1);
+    if (explicit_vp) {
+        SDL_GPUViewport vp = {64, 64, 64, 64, 0, 1};
+        SDL_SetGPUViewport(rp, &vp);
+    }
+    push_identity(cb);
+    push_tint(cb, 1, 1, 1, 1);
+    SDL_DrawGPUPrimitives(rp, 24, 1, 0, 0);
+    SDL_EndGPURenderPass(rp);
+    submit_wait(cb);
+    Uint8 *img = download_rt(rt, RT_W, RT_H);
+    if (img) {
+        const int org = explicit_vp ? 64 : 0, lo = org + (explicit_vp ? 16 : 32), hi = org + (explicit_vp ? 48 : 96);
+        CKDOM(img, lo, lo, 'r', "top-left (NDC -x +y)");
+        CKDOM(img, hi, lo, 'g', "top-right (NDC +x +y)");
+        CKDOM(img, lo, hi, 'b', "bottom-left (NDC -x -y)");
+        CKDOM(img, hi, hi, 'y', "bottom-right (NDC +x -y)");
+        if (explicit_vp) {
+            CKDOM(img, 32, 32, 'k', "outside the viewport: background");
+        }
+        SDL_free(img);
+    }
+    S.cur->thumb = rt;
+    SDL_ReleaseGPUBuffer(S.dev, vb);
+    SDL_ReleaseGPUGraphicsPipeline(S.dev, p);
+}
+
+static void sc_orientation(void)
+{
+    orientation("S40 ORIENTATION (NDC +Y UP)", false);
+    orientation("S41 ORIENTATION IN A VIEWPORT", true);
 }
 
 static void prim_scene(const char *name, SDL_GPUPrimitiveType prim, const Vtx *v, Uint32 n, const char *point_hint, SDL_GPUFillMode fill,
@@ -1685,6 +1764,18 @@ static void sc_errors(void)
     SDL_GPUBuffer *b = SDL_CreateGPUBuffer(S.dev, &bi);
     expect_error("STORAGE BUFFER", b == NULL);
 
+    SDL_GPUShaderCreateInfo si;
+    SDL_zero(si);
+    si.format = SDL_GPU_SHADERFORMAT_PRIVATE;
+    si.code = tex_gsh;
+    si.code_size = tex_gsh_len;
+    si.entrypoint = "main";
+    si.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    si.num_samplers = 0;   /* the shader has one, at binding 0 */
+    SDL_ClearError();
+    SDL_GPUShader *sh = SDL_CreateGPUShader(S.dev, &si);
+    expect_error("UNDECLARED SAMPLER", sh == NULL);
+
     begin_test("ERR BC7 FORMAT NOT SUPPORTED");
     CK(!SDL_GPUTextureSupportsFormat(S.dev, SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER),
        "BC7 must not be advertised as supported");
@@ -1710,6 +1801,7 @@ void scenes_init(void)
 }
 
 #include "scenes_ext.c"
+#include "scenes_storage.c"
 
 void scenes_run_all(void)
 {
@@ -1732,6 +1824,7 @@ void scenes_run_all(void)
     sc_stencil();
     sc_cull();
     sc_viewport_scissor();
+    sc_orientation();
     sc_primitives();
     sc_mrt();
     sc_rt_chain();
@@ -1739,5 +1832,6 @@ void scenes_run_all(void)
     sc_copies();
     sc_fences();
     scenes_run_ext();
+    sc_storage();
     sc_errors();
 }

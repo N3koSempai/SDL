@@ -282,8 +282,8 @@ static void draw_thumbs(SDL_GPURenderPass *rp, SDL_GPUCommandBuffer *cb)
         }
         int cols = 8;
         int cx = idx % cols, cy = idx / cols;
-        float w = 150, h = 86;
-        float x = 10 + (float)cx * 156, y = 84 + (float)cy * 104;
+        float w = 150, h = 72;
+        float x = 10 + (float)cx * 156, y = 84 + (float)cy * 88;
         float ndcx = (x + w / 2) / DW * 2 - 1, ndcy = (y + h / 2) / DH * 2 - 1;
         float m[16];
         mat_trs(m, ndcx, ndcy, w / DW, h / DH);
@@ -294,7 +294,7 @@ static void draw_thumbs(SDL_GPURenderPass *rp, SDL_GPUCommandBuffer *cb)
         SDL_BindGPUFragmentSamplers(rp, 0, &tb, 1);
         SDL_DrawGPUPrimitives(rp, 6, 1, 0, 0);
         idx++;
-        if (idx >= 48) {
+        if (idx >= 56) {
             break;
         }
     }
@@ -329,12 +329,12 @@ static void draw_fmt_swatches(SDL_GPURenderPass *rp, SDL_GPUCommandBuffer *cb)
 static void draw_labels_for_thumbs(void)
 {
     int idx = 0;
-    for (int i = 0; i < S.nres && idx < 48; i++) {
+    for (int i = 0; i < S.nres && idx < 56; i++) {
         if (!S.res[i].thumb || S.res[i].has_exp) {
             continue;
         }
         int cx = idx % 8, cy = idx / 8;
-        float x = 10 + (float)cx * 156, y = 84 + (float)cy * 104 + 88;
+        float x = 10 + (float)cx * 156, y = 84 + (float)cy * 88 + 74;
         Result *r = &S.res[i];
         text(x, y, 1, r->pass ? 0.4f : 1.0f, r->pass ? 1.0f : 0.4f, 0.4f, "%.24s", r->name);
         idx++;

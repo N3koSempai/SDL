@@ -113,9 +113,9 @@ static SDL_GPUBuffer *GX2D_CreateBuffer(SDL_GPURenderer *driverData, SDL_GPUBuff
 {
     (void)driverData;
     (void)name;
-    if (usage & (SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ |
-                 SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE)) {
-        GX2D_UNSUPPORTED_LOG("storage buffers");
+    /* Graphics read-only storage buffers are read by the shader with a native fetch (see BindStorageBuffers). */
+    if (usage & (SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE)) {
+        GX2D_UNSUPPORTED_LOG("compute storage buffers");
         return NULL;
     }
     GX2DBuffer *b = (GX2DBuffer *)SDL_calloc(1, sizeof(*b));
@@ -282,9 +282,10 @@ static SDL_GPUTexture *GX2D_CreateTexture(SDL_GPURenderer *driverData, const SDL
         GX2D_UNSUPPORTED("cubemap arrays");
         return NULL;
     }
-    if (ci->usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
-                     SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
-        GX2D_UNSUPPORTED("storage textures");
+    /* Graphics read-only storage textures are ordinary textures read with texelFetch. */
+    if (ci->usage & (SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
+                     SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
+        GX2D_UNSUPPORTED("compute storage textures");
         return NULL;
     }
     GX2DTexture *t = (GX2DTexture *)SDL_calloc(1, sizeof(*t));
@@ -525,19 +526,40 @@ static void GX2D_ReleaseSampler(SDL_GPURenderer *driverData, SDL_GPUSampler *sam
 
 /* ---------- shaders (.gsh = CafeGLSL's GFD) ---------- */
 
+/* The driver places storage textures and buffers right after the samplers (SDL_gpu's binding order). A sampler variable
+ * beyond the declared samplers and storage textures means the shader does not follow it, and it would read the wrong slot.
+ * (Storage buffer bindings are not listed in the .gsh, so they cannot be checked.) */
+static void FreeShader(GX2DRenderer *r, void *p);
+
+static bool CheckSamplerLocations(const GX2SamplerVar *vars, uint32_t count, const SDL_GPUShaderCreateInfo *ci)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        if (vars[i].location >= ci->num_samplers + ci->num_storage_textures) {
+            SDL_SetError("SDL_gpu/GX2: sampler '%s' is at binding %u, but the shader declares %u samplers and %u storage textures",
+                         vars[i].name, (unsigned)vars[i].location, (unsigned)ci->num_samplers, (unsigned)ci->num_storage_textures);
+            return false;
+        }
+    }
+    return true;
+}
+
 static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_GPUShaderCreateInfo *ci)
 {
-    (void)driverData;
     if (ci->format != SDL_GPU_SHADERFORMAT_PRIVATE) {
         SDL_SetError("SDL_gpu/GX2: the shader format must be SDL_GPU_SHADERFORMAT_PRIVATE (.gsh from CafeGLSL)");
         return NULL;
     }
-    if (ci->num_storage_textures || ci->num_storage_buffers) {
-        GX2D_UNSUPPORTED("shaders with storage textures/buffers");
+    if (ci->num_storage_textures > GX2D_MAX_STORAGE || ci->num_storage_buffers > GX2D_MAX_STORAGE ||
+        ci->num_samplers + ci->num_storage_textures + ci->num_storage_buffers > 16) {
+        GX2D_UNSUPPORTED("more than 16 samplers, storage textures and storage buffers in one shader stage");
         return NULL;
     }
     if (ci->stage != SDL_GPU_SHADERSTAGE_VERTEX && ci->stage != SDL_GPU_SHADERSTAGE_FRAGMENT) {
         SDL_SetError("SDL_gpu/GX2: invalid shader stage");
+        return NULL;
+    }
+    if ((ci->num_storage_textures || ci->num_storage_buffers) && !GX2D_EnsureNullResources((GX2DRenderer *)driverData)) {
+        SDL_SetError("SDL_gpu/GX2: out of memory for the null storage resources");
         return NULL;
     }
     GX2DShader *sh = (GX2DShader *)SDL_calloc(1, sizeof(*sh));
@@ -547,6 +569,8 @@ static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_G
     sh->stage = ci->stage;
     sh->num_samplers = ci->num_samplers;
     sh->num_uniform_buffers = ci->num_uniform_buffers;
+    sh->num_storage_textures = ci->num_storage_textures;
+    sh->num_storage_buffers = ci->num_storage_buffers;
     const void *file = ci->code;
     if (ci->stage == SDL_GPU_SHADERSTAGE_VERTEX) {
         if (GFDGetVertexShaderCount(file) < 1) {
@@ -579,6 +603,10 @@ static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_G
                         (unsigned)sh->vs->uniformBlockCount, (unsigned)sh->vs->samplerVarCount, (unsigned)ci->num_uniform_buffers,
                         (unsigned)ci->num_samplers);
         }
+        if (!CheckSamplerLocations(sh->vs->samplerVars, sh->vs->samplerVarCount, ci)) {
+            FreeShader(NULL, sh);
+            return NULL;
+        }
     } else {
         if (GFDGetPixelShaderCount(file) < 1) {
             SDL_SetError("SDL_gpu/GX2: the .gsh does not contain a pixel shader");
@@ -609,6 +637,10 @@ static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_G
             SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: the pixel shader has %u blocks/%u samplers but %u/%u were declared (tolerated)",
                         (unsigned)sh->ps->uniformBlockCount, (unsigned)sh->ps->samplerVarCount, (unsigned)ci->num_uniform_buffers,
                         (unsigned)ci->num_samplers);
+        }
+        if (!CheckSamplerLocations(sh->ps->samplerVars, sh->ps->samplerVarCount, ci)) {
+            FreeShader(NULL, sh);
+            return NULL;
         }
     }
     sh->refs = 1;
@@ -868,6 +900,16 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     MarkTexDirty(cb, t);
 }
 
+/* A storage buffer is fetched through the GPU's texture cache, an attribute or uniform buffer through its own caches. */
+static void InvalidateBufferRange(const GX2DBuffer *b, void *ptr, Uint32 size)
+{
+    GX2InvalidateMode mode = GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER;
+    if (b->usage & SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ) {
+        mode = (GX2InvalidateMode)(mode | GX2_INVALIDATE_MODE_TEXTURE);
+    }
+    GX2D_Invalidate(mode, ptr, size);
+}
+
 static void GX2D_UploadToBuffer(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUTransferBufferLocation *src,
                                 const SDL_GPUBufferRegion *dst, bool cycle)
 {
@@ -897,7 +939,7 @@ static void GX2D_UploadToBuffer(SDL_GPUCommandBuffer *commandBuffer, const SDL_G
     }
     SDL_memcpy((Uint8 *)b->data + dst->offset, (const Uint8 *)tb->data + src->offset, dst->size);
     DCFlushRange((Uint8 *)b->data + dst->offset, dst->size);
-    GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, (Uint8 *)b->data + dst->offset, dst->size);
+    InvalidateBufferRange(b, (Uint8 *)b->data + dst->offset, dst->size);
 }
 
 static void GX2D_CopyTextureToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUTextureLocation *src,
@@ -976,7 +1018,7 @@ static void GX2D_CopyBufferToBuffer(SDL_GPUCommandBuffer *commandBuffer, const S
     GX2D_WaitEpoch(cb->r, t->bound_epoch);
     SDL_memmove((Uint8 *)t->data + dst->offset, (Uint8 *)s->data + src->offset, size);
     DCFlushRange((Uint8 *)t->data + dst->offset, size);
-    GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, (Uint8 *)t->data + dst->offset, size);
+    InvalidateBufferRange(t, (Uint8 *)t->data + dst->offset, size);
 }
 
 /* Copies (in the GX2 stream) a whole level of `t` to a new linear surface of the level's size.

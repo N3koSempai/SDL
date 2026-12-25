@@ -289,12 +289,28 @@ static void SetDefaultState(GX2DCommandBuffer *cb)
     GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, FALSE, FALSE);
 }
 
+static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUGraphicsPipeline *pipeline);
+
+/* The viewport and the scissor are remembered so that GX2D_RestorePass can emit them again. */
+static void EmitViewport(GX2DCommandBuffer *cb, float x, float y, float w, float h, float near_z, float far_z)
+{
+    const float v[6] = { x, y, w, h, near_z, far_z };
+    SDL_memcpy(cb->viewport, v, sizeof(v));
+    GX2SetViewport(x, y, w, h, near_z, far_z);
+}
+
+static void EmitScissor(GX2DCommandBuffer *cb, Uint32 x, Uint32 y, Uint32 w, Uint32 h)
+{
+    const Uint32 s[4] = { x, y, w, h };
+    SDL_memcpy(cb->scissor, s, sizeof(s));
+    GX2SetScissor(x, y, w, h);
+}
+
 static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUColorTargetInfo *colors,
                                  Uint32 num_colors, const SDL_GPUDepthStencilTargetInfo *ds)
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     GX2DRenderer *r = cb->r;
-    WIIU_Output *tvout = &r->vdata->outputs[WIIU_OUTPUT_TV];
     GX2ColorBuffer cbufs[MAX_COLOR_TARGET_BINDINGS];
     GX2DepthBuffer dbuf;
     bool have_depth = false;
@@ -305,10 +321,15 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     cb->vsamp_dirty = cb->fsamp_dirty = true;
     SDL_zero(cb->vsamp);
     SDL_zero(cb->fsamp);
+    cb->vstorage_dirty = cb->fstorage_dirty = true;
+    SDL_zero(cb->vsbuf);
+    SDL_zero(cb->fsbuf);
+    SDL_zero(cb->vstex);
+    SDL_zero(cb->fstex);
 
     /* 1) clean context BEFORE the clears (the previous one may have freed buffers still bound), then the clears:
      *    GX2ClearColor/ClearDepthStencil dirty the context, so it is restored afterwards and everything is bound again */
-    GX2SetContextState(tvout->context);
+    GX2SetContextState(r->ctx);
     for (Uint32 i = 0; i < num_colors; i++) {
         GX2DTexture *t = (GX2DTexture *)colors[i].texture;
         if (!t || !t->surface.image) {
@@ -361,25 +382,80 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     }
 
     /* 2) clean context + buffers + default state */
-    GX2SetContextState(tvout->context);
+    GX2SetContextState(r->ctx);
     for (Uint32 i = 0; i < num_colors; i++) {
         GX2SetColorBuffer(&cbufs[i], (GX2RenderTarget)i);
     }
     if (have_depth) {
         GX2SetDepthBuffer(&dbuf);
     }
-    GX2SetViewport(0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f);
-    GX2SetScissor(0, 0, w, h);
+    if (cb->r->flip_viewport) {   /* see GX2D_SetViewport */
+        EmitViewport(cb, 0.0f, (float)h, (float)w, -(float)h, 0.0f, 1.0f);
+    } else {
+        EmitViewport(cb, 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f);
+    }
+    EmitScissor(cb, 0, 0, w, h);
     GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
     SetDefaultState(cb);
     cb->rt_w = w;
     cb->rt_h = h;
+
+    for (Uint32 i = 0; i < num_colors; i++) {
+        cb->pass_color[i] = (GX2DTexture *)colors[i].texture;
+        cb->pass_cbuf[i] = cbufs[i];
+    }
+    cb->pass_num_colors = num_colors;
+    cb->pass_depth = have_depth ? (GX2DTexture *)ds->texture : NULL;
+    if (have_depth) {
+        cb->pass_dbuf = dbuf;
+    }
+    r->pass_cb = cb;
+}
+
+/* The foreground came back while a render pass was open (the application processed events inside it). The video
+ * driver has made its own context current; ours was shadowed by the GPU, so loading it brings the pass state back.
+ * The viewport, the scissor, the pipeline and its bindings are emitted again anyway, and what lived in MEM1 has a new
+ * address. */
+void GX2D_RestorePass(GX2DRenderer *r)
+{
+    GX2DCommandBuffer *cb = r->pass_cb;
+    if (!cb) {
+        return;
+    }
+    GX2SetContextState(r->ctx);
+    for (Uint32 i = 0; i < cb->pass_num_colors; i++) {
+        GX2DTexture *t = cb->pass_color[i];
+        if (t->is_swapchain) {   /* the video driver allocated a new color buffer: refresh the wrapper */
+            for (Uint32 k = 0; k < r->num_windows; k++) {
+                if (r->windows[k].swap == t) {
+                    t->surface = r->vdata->outputs[r->windows[k].output].color_buffer.surface;
+                }
+            }
+        }
+        if (t->surface.image) {
+            cb->pass_cbuf[i].surface.image = t->surface.image;
+            GX2InitColorBufferRegs(&cb->pass_cbuf[i]);
+            GX2SetColorBuffer(&cb->pass_cbuf[i], (GX2RenderTarget)i);
+        }
+    }
+    if (cb->pass_depth && cb->pass_depth->surface.image) {
+        cb->pass_dbuf.surface.image = cb->pass_depth->surface.image;
+        GX2InitDepthBufferRegs(&cb->pass_dbuf);
+        GX2SetDepthBuffer(&cb->pass_dbuf);
+    }
+    EmitViewport(cb, cb->viewport[0], cb->viewport[1], cb->viewport[2], cb->viewport[3], cb->viewport[4], cb->viewport[5]);
+    EmitScissor(cb, cb->scissor[0], cb->scissor[1], cb->scissor[2], cb->scissor[3]);
+    /* marks vertex buffers, uniforms, samplers and storage as pending: the next draw emits them */
+    if (cb->pipeline) {
+        GX2D_BindGraphicsPipeline((SDL_GPUCommandBuffer *)cb, (SDL_GPUGraphicsPipeline *)cb->pipeline);
+    }
 }
 
 static void GX2D_EndRenderPass(SDL_GPUCommandBuffer *commandBuffer)
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     cb->pipeline = NULL;
+    cb->r->pass_cb = NULL;
 }
 
 static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUGraphicsPipeline *pipeline)
@@ -398,6 +474,7 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
         cb->fubo[i].dirty = cb->fubo[i].ptr != NULL;
     }
     cb->vsamp_dirty = cb->fsamp_dirty = true;
+    cb->vstorage_dirty = cb->fstorage_dirty = true;
 
     GX2SetFetchShader(&p->fetch);
     GX2SetVertexShader(p->vs->vs);
@@ -456,16 +533,28 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
     GX2SetBlendConstantColor(cb->blend_const[0], cb->blend_const[1], cb->blend_const[2], cb->blend_const[3]);
 }
 
+/* Viewport without any flip: for the driver's own shaders (blit), which were converted for GX2's native +Y-down-in-shader layout. */
+static void GX2D_SetViewportRaw(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUViewport *v)
+{
+    EmitViewport((GX2DCommandBuffer *)commandBuffer, v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
+}
+
+/* SDL_gpu's NDC has +Y up and its viewport origin is the top-left corner. Shaders converted by wiiu-shaderc are mirrored in Y
+ * (--flip-vert-y), so the viewport is mirrored back here, as SDL's Vulkan backend does with a negative height. */
 static void GX2D_SetViewport(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUViewport *v)
 {
-    (void)commandBuffer;
-    GX2SetViewport(v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    if (cb->r->flip_viewport) {
+        EmitViewport(cb, v->x, v->y + v->h, v->w, -v->h, v->min_depth, v->max_depth);
+    } else {
+        EmitViewport(cb, v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
+    }
 }
 
 static void GX2D_SetScissor(SDL_GPUCommandBuffer *commandBuffer, const SDL_Rect *s)
 {
-    (void)commandBuffer;
-    GX2SetScissor((uint32_t)SDL_max(0, s->x), (uint32_t)SDL_max(0, s->y), (uint32_t)SDL_max(0, s->w), (uint32_t)SDL_max(0, s->h));
+    EmitScissor((GX2DCommandBuffer *)commandBuffer, (Uint32)SDL_max(0, s->x), (Uint32)SDL_max(0, s->y), (Uint32)SDL_max(0, s->w),
+                (Uint32)SDL_max(0, s->h));
 }
 
 static void GX2D_SetBlendConstants(SDL_GPUCommandBuffer *commandBuffer, SDL_FColor c)
@@ -540,6 +629,114 @@ static void GX2D_BindFragmentSamplers(SDL_GPUCommandBuffer *commandBuffer, Uint3
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     BindSamplers(cb, cb->fsamp, first, b, n);
     cb->fsamp_dirty = true;
+}
+
+/* ---------- storage (read-only) ----------
+ * SDL_gpu numbers the resources of a shader stage as: samplers, then storage textures, then storage buffers (the GLSL binding).
+ * The GPU keeps all of them in one bank of 16 resources per stage, so the SDL binding is also the resource index.
+ * A storage texture is an ordinary texture (read with texelFetch). A storage buffer is a "valid buffer" resource that the shader
+ * reads with a native fetch; GX2 has no call to write that descriptor, so it is sent as a raw SET_RESOURCE packet. */
+
+static void GX2D_BindVertexStorageTextures(SDL_GPUCommandBuffer *commandBuffer, Uint32 first, SDL_GPUTexture *const *t, Uint32 n)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < n && first + i < GX2D_MAX_STORAGE; i++) {
+        cb->vstex[first + i] = (GX2DTexture *)t[i];
+    }
+    cb->vstorage_dirty = true;
+}
+
+static void GX2D_BindFragmentStorageTextures(SDL_GPUCommandBuffer *commandBuffer, Uint32 first, SDL_GPUTexture *const *t, Uint32 n)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < n && first + i < GX2D_MAX_STORAGE; i++) {
+        cb->fstex[first + i] = (GX2DTexture *)t[i];
+    }
+    cb->fstorage_dirty = true;
+}
+
+static void GX2D_BindVertexStorageBuffers(SDL_GPUCommandBuffer *commandBuffer, Uint32 first, SDL_GPUBuffer *const *b, Uint32 n)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < n && first + i < GX2D_MAX_STORAGE; i++) {
+        cb->vsbuf[first + i] = (GX2DBuffer *)b[i];
+        if (cb->vsbuf[first + i]) {
+            TouchBuffer(cb, cb->vsbuf[first + i]);
+        }
+    }
+    cb->vstorage_dirty = true;
+}
+
+static void GX2D_BindFragmentStorageBuffers(SDL_GPUCommandBuffer *commandBuffer, Uint32 first, SDL_GPUBuffer *const *b, Uint32 n)
+{
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    for (Uint32 i = 0; i < n && first + i < GX2D_MAX_STORAGE; i++) {
+        cb->fsbuf[first + i] = (GX2DBuffer *)b[i];
+        if (cb->fsbuf[first + i]) {
+            TouchBuffer(cb, cb->fsbuf[first + i]);
+        }
+    }
+    cb->fstorage_dirty = true;
+}
+
+/* Writes the descriptor of a read-only buffer into resource `unit` of the vertex or pixel stage.
+ * Layout (AMD R700 ISA, valid buffer): address, size - 1, {stride 4, 32-bit uint data, big-endian words}, request size 1, type "buffer". */
+static void EmitStorageBuffer(const void *data, Uint32 size, Uint32 unit, bool vertex)
+{
+    static __attribute__((aligned(64))) Uint32 packet[16];
+    packet[0] = 0xC0076D00u;                                  /* PM4 type 3, SET_RESOURCE, 1 + 7 words */
+    packet[1] = vertex ? 0x460u + 7u * unit : 7u * unit;      /* offset of the resource inside the bank */
+    packet[2] = OSEffectiveToPhysical((uint32_t)(uintptr_t)data);
+    packet[3] = size - 1u;
+    packet[4] = (4u << 8) | (13u << 20) | (1u << 26) | (2u << 30);   /* stride 4, FMT_32, NUM_FORMAT_INT, ENDIAN_8IN32 */
+    packet[5] = 1u;
+    packet[6] = 0;
+    packet[7] = 0;
+    packet[8] = 0xC0000000u;                                  /* TYPE = VALID_BUFFER */
+    DCFlushRange(packet, 36);
+    GX2CopyDisplayList(packet, 36);
+}
+
+static void WarnUnboundStorage(GX2DRenderer *r)
+{
+    if (!r->warned_unbound_storage) {
+        r->warned_unbound_storage = true;
+        SDL_SetError("SDL_gpu/GX2: a shader declares a storage resource with nothing valid bound to it: it reads zeros");
+        SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", SDL_GetError());
+    }
+}
+
+/* Every declared slot gets a descriptor, so that none keeps the one of an earlier draw. */
+static void ApplyStorage(GX2DCommandBuffer *cb, const GX2DShader *sh, bool vertex)
+{
+    GX2DRenderer *r = cb->r;
+    GX2DBuffer *const *bufs = vertex ? cb->vsbuf : cb->fsbuf;
+    GX2DTexture *const *texs = vertex ? cb->vstex : cb->fstex;
+    Uint32 unit = sh->num_samplers;
+    for (Uint32 k = 0; k < sh->num_storage_textures; k++, unit++) {
+        const GX2Texture *tex = &r->null_texture;
+        if (texs[k] && texs[k]->surface.image) {
+            tex = &texs[k]->tex;
+        } else {
+            WarnUnboundStorage(r);
+        }
+        if (vertex) {
+            GX2SetVertexTexture((GX2Texture *)tex, unit);
+            GX2SetVertexSampler(&r->storage_sampler, unit);
+        } else {
+            GX2SetPixelTexture((GX2Texture *)tex, unit);
+            GX2SetPixelSampler(&r->storage_sampler, unit);
+        }
+    }
+    for (Uint32 k = 0; k < sh->num_storage_buffers; k++, unit++) {
+        const GX2DBuffer *b = bufs[k];
+        if (b && b->data && (b->size & ~3u) != 0) {
+            EmitStorageBuffer(b->data, b->size & ~3u, unit, vertex);
+        } else {
+            WarnUnboundStorage(r);
+            EmitStorageBuffer(r->null_buffer, GX2D_NULL_BUFFER_SIZE, unit, vertex);
+        }
+    }
 }
 
 /* ---------- uniforms ---------- */
@@ -647,10 +844,18 @@ static void ApplyDrawState(GX2DCommandBuffer *cb)
             cb->fubo[slot].dirty = false;
         }
     }
+    if (cb->vstorage_dirty) {
+        ApplyStorage(cb, p->vs, true);
+        cb->vstorage_dirty = false;
+    }
+    if (cb->fstorage_dirty) {
+        ApplyStorage(cb, p->fs, false);
+        cb->fstorage_dirty = false;
+    }
     if (cb->fsamp_dirty) {
         for (uint32_t k = 0; k < p->fs->ps->samplerVarCount; k++) {
             uint32_t loc = p->fs->ps->samplerVars[k].location;
-            if (loc >= GX2D_MAX_SAMPLERS) {
+            if (loc >= p->fs->num_samplers) {   /* a storage texture: ApplyStorage() set it */
                 continue;
             }
             GX2DTexture *t = (GX2DTexture *)cb->fsamp[loc].texture;
@@ -665,7 +870,7 @@ static void ApplyDrawState(GX2DCommandBuffer *cb)
     if (cb->vsamp_dirty) {
         for (uint32_t k = 0; k < p->vs->vs->samplerVarCount; k++) {
             uint32_t loc = p->vs->vs->samplerVars[k].location;
-            if (loc >= GX2D_MAX_SAMPLERS) {
+            if (loc >= p->vs->num_samplers) {   /* a storage texture: ApplyStorage() set it */
                 continue;
             }
             GX2DTexture *t = (GX2DTexture *)cb->vsamp[loc].texture;

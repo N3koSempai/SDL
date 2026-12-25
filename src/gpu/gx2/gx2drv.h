@@ -32,7 +32,9 @@
 
 #include <coreinit/memdefaultheap.h>
 #include <coreinit/cache.h>
+#include <coreinit/memorymap.h>
 #include <coreinit/time.h>
+#include <gx2/displaylist.h>
 #include <gx2/draw.h>
 #include <gx2/event.h>
 #include <gx2/mem.h>
@@ -49,10 +51,13 @@
 #include <gx2/utils.h>
 #include <gx2/enum.h>
 #include <gfd.h>
+#include <malloc.h>
 
 #define GX2D_MAX_STAGE_UBO   MAX_UNIFORM_BUFFERS_PER_STAGE
 #define GX2D_MAX_SAMPLERS    MAX_TEXTURE_SAMPLERS_PER_STAGE
 #define GX2D_UBO_REGIONS     3
+#define GX2D_NULL_BUFFER_SIZE 256   /* bytes of zeros bound in place of a missing storage buffer */
+#define GX2D_MAX_STORAGE     8   /* storage buffers or textures per stage; they share the 16-entry resource bank with the samplers */
 #define GX2D_MAX_CMDBUFS     8
 #define GX2D_MAX_WINDOWS     2
 
@@ -152,6 +157,7 @@ typedef struct GX2DShader
     GX2PixelShader *ps;
     void *program;
     Uint32 num_samplers, num_uniform_buffers;
+    Uint32 num_storage_textures, num_storage_buffers;
     Uint32 refs;               /* 1 for the owner (SDL_GPUShader) + 1 per pipeline that uses it */
 } GX2DShader;
 
@@ -216,8 +222,18 @@ struct GX2DCommandBuffer
     SDL_GPUIndexElementSize isize;
     SDL_GPUTextureSamplerBinding vsamp[GX2D_MAX_SAMPLERS], fsamp[GX2D_MAX_SAMPLERS];
     bool vsamp_dirty, fsamp_dirty;
+    GX2DBuffer *vsbuf[GX2D_MAX_STORAGE], *fsbuf[GX2D_MAX_STORAGE];     /* read-only storage buffers, by SDL slot */
+    GX2DTexture *vstex[GX2D_MAX_STORAGE], *fstex[GX2D_MAX_STORAGE];    /* read-only storage textures, by SDL slot */
+    bool vstorage_dirty, fstorage_dirty;
     GX2DUniformSlot vubo[GX2D_MAX_STAGE_UBO], fubo[GX2D_MAX_STAGE_UBO];
     Uint32 rt_w, rt_h;
+    float viewport[6];         /* last GX2SetViewport of the pass (x, y, w, h, near, far), already flipped */
+    Uint32 scissor[4];         /* last GX2SetScissor of the pass (x, y, w, h) */
+    /* targets of the open render pass, to bind them again if the foreground changes inside it */
+    GX2DTexture *pass_color[MAX_COLOR_TARGET_BINDINGS], *pass_depth;
+    GX2ColorBuffer pass_cbuf[MAX_COLOR_TARGET_BINDINGS];
+    GX2DepthBuffer pass_dbuf;
+    Uint32 pass_num_colors;
     Uint32 present_mask;               /* windows whose swapchain was acquired in this cb */
     SDL_GPUTexture *swap_tex[GX2D_MAX_WINDOWS];
     float blend_const[4];
@@ -256,12 +272,14 @@ struct GX2DRenderer
     GX2DWindow windows[GX2D_MAX_WINDOWS];
     Uint32 num_windows;
     GX2DCommandBuffer cmdbufs[GX2D_MAX_CMDBUFS];
-    GX2ContextState *ctx;       /* context used for all passes (the TV output's) */
+    GX2ContextState *ctx;       /* context state of the renderer: every pass runs in it, the video driver never touches it */
+    GX2DCommandBuffer *pass_cb; /* command buffer with an open render pass, or NULL */
 
     /* uniform ring (3 regions, one per frame in flight) */
     void *ubo_ring;
     Uint32 ubo_region, ubo_off;
     int ubo_mode;   /* 0 = GX2Invalidate per push (for Cemu), 1 = per region, 2 = per region + DCZeroRange (default). Hint SDL_GPU_GX2_UBO_INVALIDATE = perpush|region|region_dcz */
+    bool flip_viewport;   /* hint SDL_GPU_GX2_FLIP_VIEWPORT (default 1): mirror the viewport so SDL_gpu's NDC +Y is up; 0 = the older layout (+Y down) */
     bool ubo_perpush_inval;   /* hint SDL_GPU_GX2_UBO_INVALIDATE: "region" = invalidate once per region; other/absent = GX2Invalidate on every push */
     OSTime ubo_ts[GX2D_UBO_REGIONS];
 
@@ -275,6 +293,10 @@ struct GX2DRenderer
     Uint32 ubo_region_size;     /* bytes per uniform ring region (hint SDL_GPU_GX2_UBO_RING_KB) */
     int mem1_policy;            /* 0 auto, 1 force MEM1, 2 force MEM2 (hint SDL_GPU_GX2_RT_MEMORY) */
     float point_size;
+    GX2Sampler storage_sampler;   /* point + clamp: storage textures are read with texelFetch, but a fetch still needs a sampler */
+    void *null_buffer;            /* zeros: stands in for a declared storage buffer that has nothing valid bound */
+    GX2Texture null_texture;      /* 1x1 zeros: the same for storage textures */
+    bool warned_unbound_storage;
     SDL_GPUShader *blit_vs[4], *blit_fs[4];   /* internal Blit/GenerateMipmaps shaders per source type: 2D, array, 3D, cube (created lazily) */
     SDL_GPUGraphicsPipeline *blit_pipe[4];
 };
@@ -283,6 +305,7 @@ struct GX2DRenderer
 void GX2D_Defer(GX2DRenderer *r, void (*fn)(GX2DRenderer *, void *), void *arg);
 void GX2D_CollectDeferred(GX2DRenderer *r);
 void *GX2D_Alloc(Uint32 size, Uint32 align);
+bool GX2D_EnsureNullResources(GX2DRenderer *r);
 void GX2D_Free(void *p);
 void GX2D_RingReset(GX2DRenderer *r);
 void GX2D_WaitEpoch(GX2DRenderer *r, Uint32 epoch);
@@ -295,6 +318,7 @@ void GX2D_TextureTouched(GX2DCommandBuffer *cb, GX2DTexture *t);
 bool GX2D_FormatInfo(SDL_GPUTextureFormat f, GX2SurfaceFormat *out, bool *is_depth, Uint32 *bpp_or_blockbytes,
                      bool *compressed, int *bytes_swap, uint32_t *comp, bool *srgb);
 void GX2D_Mem1Lost(GX2DRenderer *r, bool acquired);
+void GX2D_RestorePass(GX2DRenderer *r);
 GX2DTexture *GX2D_WrapSwapchain(GX2DRenderer *r, WIIU_Output *out);
 
 #endif

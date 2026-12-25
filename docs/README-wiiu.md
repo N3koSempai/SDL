@@ -143,10 +143,16 @@ released and regained from the event pump on that thread.
 * Shaders must be `SDL_GPU_SHADERFORMAT_PRIVATE`: `.gsh` files made with
   [CafeGLSL](https://github.com/Exzap/CafeGLSL) (`glslcompiler --uniform-mode
   block`), usually from GLSL 330 produced by SPIRV-Cross from SPIR-V. SPIR-V
-  and the other formats are not accepted by this driver.
+  and the other formats are not accepted by this driver. `build-scripts/wiiu/`
+  has a tool that does those steps (see its README).
+* NDC follows SDL_gpu: +Y is up. The driver mirrors the viewport for this; see
+  `SDL_GPU_GX2_FLIP_VIEWPORT` below.
+* Read-only storage buffers and storage textures work in vertex and fragment
+  shaders; see "Read-only storage" below.
 * Not supported (the call fails with an explicit `SDL_GetError()` message, it
-  never hangs): compute shaders and compute passes; storage buffers and storage
-  textures; indirect draws; MSAA textures and pipelines; cubemap arrays;
+  never hangs): compute shaders and compute passes; compute storage buffers and
+  textures (so nothing can write to storage); indirect draws; MSAA textures and
+  pipelines; cubemap arrays;
   `SDL_CancelGPUCommandBuffer`; copies between textures of different formats,
   partial copies of depth textures and downloads of depth textures; present
   modes other than VSYNC and IMMEDIATE; swapchain compositions other than SDR;
@@ -156,9 +162,35 @@ released and regained from the event pump on that thread.
   driver skips the GX2 calls that flush, wait for the GPU or invalidate
   caches: they never return once the HOME menu is closing the application.
   Resources can still be released and the device destroyed at that point.
+* HOME is handled by the event pump. It is best to pump events between render
+  passes. If the foreground changes inside one, the driver restores the pass
+  and the following draws work, but whatever was in MEM1 (see
+  `SDL_GPU_GX2_RT_MEMORY`), including the swapchain texture, loses what had
+  been drawn before HOME.
 * Only one GPU device can exist at a time.
-* The SDL_GPU render driver (`SDL_RENDER_GPU`) is off by default on Wii U,
-  because there are no GX2 render shaders yet; the `wiiu` renderer is used.
+* The SDL_GPU render driver (`SDL_RENDER_GPU`) is off by default on Wii U.
+  Configure SDL with `-DSDL_RENDER_GPU=ON` to build it, and select it with
+  `SDL_HINT_RENDER_DRIVER` set to `gpu`; otherwise the `gx2` renderer is used.
+  Its shaders are precompiled in
+  `src/render/gpu/SDL_render_private_shaders.h`; regenerate them with
+  `src/render/gpu/build_shaders_wiiu.sh`.
+
+Read-only storage:
+
+* **Hardware only for storage buffers:** Cemu does not execute the buffer fetch,
+  so shaders that read a storage buffer only work on a console.
+* A storage buffer is read as 32-bit words only: its size is rounded down to a
+  multiple of 4 bytes.
+* Writing storage-buffer shaders needs the `wiiu` branch of
+  [lousyphreak/CafeGLSL](https://github.com/lousyphreak/CafeGLSL); the official
+  release does not accept them
+  (`build-scripts/wiiu/build-cafeglsl-wiiu.sh` builds it).
+* Resources follow SDL_gpu's binding order in each stage: samplers, then storage
+  textures, then storage buffers. A shader with a sampler binding outside that
+  range fails to be created; storage buffer bindings cannot be checked, since
+  the `.gsh` does not list them.
+* A storage slot that the shader declares and that has nothing bound reads
+  zeros, and the first such draw logs an error.
 
 Hints:
 
@@ -169,6 +201,9 @@ Hints:
   uses MEM1. `mem1` requires it: creating the texture fails if MEM1 is full.
   The hint is read each time a texture is created, and the last value set is
   kept if it is later unset.
+* `SDL_GPU_GX2_FLIP_VIEWPORT` (default `1`): `0` turns off the viewport mirror,
+  which leaves NDC with +Y down, as older versions of this driver did. It is
+  read each time a command buffer is acquired; set it before the first one.
 * `SDL_GPU_GX2_UBO_RING_KB`: size in KiB of each of the 3 regions of the
   uniform ring (64 to 32768, default 8192, that is 24 MiB of MEM2 in total).
   Lower it if the application does not push many uniforms per frame.
@@ -188,14 +223,16 @@ GLSLCOMPILER=/path/to/glslcompiler SPIRVCROSS=/path/to/spirv-cross src/gpu/gx2/b
 The tool versions used are written at the top of each generated header.
 
 `test/wiiu/gpu_suite` is a test suite for this driver. It builds as
-`sdl3-wiiu-gpu.rpx` with the other Wii U tools (`SDL_WIIU_TOOLS`), runs about 90
+`sdl3-wiiu-gpu.rpx` with the other Wii U tools (`SDL_WIIU_TOOLS`), runs about 100
 scenes with self-checks (clear, indexed and instanced draws, uniforms, textures
 and formats, depth and stencil, blending, copies, fences, mipmaps, array, 3D and
-cube textures, and the errors for the unsupported features), and shows the
+cube textures, orientation, read-only storage, and the errors for the
+unsupported features), and shows the
 results on the TV and the GamePad. Any button moves to the next page. Some checks
 are visual and are listed as skipped. Configure with
 `-DSDL_WIIU_GPU_TEST_CEMU=ON` to run it on Cemu, which needs the uniforms to be
-invalidated on every push. The shaders are pregenerated; see
+invalidated on every push. On Cemu the tests that read a storage buffer are
+reported as skipped (hardware only). The shaders are pregenerated; see
 `test/wiiu/gpu_suite/build_shaders.sh` to regenerate them.
 
 ## Input: touch and text

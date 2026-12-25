@@ -150,11 +150,57 @@ void GX2D_RingReset(GX2DRenderer *r)
     GX2D_RingInvalidateRegion(r);
 }
 
+/* ---------- stand-ins for unbound storage resources ---------- */
+
+static void FreeNullResources(GX2DRenderer *r)
+{
+    GX2D_Free(r->null_buffer);
+    GX2D_Free(r->null_texture.surface.image);
+}
+
+/* A descriptor that is not rewritten keeps pointing at whatever was bound before, possibly freed memory: these
+ * zero-filled resources are written instead. They are created with the first shader that declares storage. */
+bool GX2D_EnsureNullResources(GX2DRenderer *r)
+{
+    if (r->null_buffer && r->null_texture.surface.image) {
+        return true;
+    }
+    r->null_buffer = GX2D_Alloc(GX2D_NULL_BUFFER_SIZE, GX2_UNIFORM_BLOCK_ALIGNMENT);
+    GX2Texture *t = &r->null_texture;
+    t->surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+    t->surface.width = t->surface.height = t->surface.depth = t->surface.mipLevels = 1;
+    t->surface.format = GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8;
+    t->surface.use = GX2_SURFACE_USE_TEXTURE;
+    t->surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+    GX2CalcSurfaceSizeAndAlignment(&t->surface);
+    t->surface.image = GX2D_Alloc(t->surface.imageSize, t->surface.alignment);
+    if (!r->null_buffer || !t->surface.image) {
+        FreeNullResources(r);
+        r->null_buffer = NULL;
+        t->surface.image = NULL;
+        return false;
+    }
+    SDL_memset(r->null_buffer, 0, GX2D_NULL_BUFFER_SIZE);
+    SDL_memset(t->surface.image, 0, t->surface.imageSize);
+    DCFlushRange(r->null_buffer, GX2D_NULL_BUFFER_SIZE);
+    DCFlushRange(t->surface.image, t->surface.imageSize);
+    GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, r->null_buffer, GX2D_NULL_BUFFER_SIZE);
+    GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, t->surface.image, t->surface.imageSize);
+    t->viewNumMips = 1;
+    t->viewNumSlices = 1;
+    t->compMap = 0x00010203;   /* RGBA */
+    GX2InitTextureRegs(t);
+    return true;
+}
+
 /* ---------- device ---------- */
 
 static void GX2D_ForegroundListener(bool acquired, void *userdata)
 {
     GX2D_Mem1Lost((GX2DRenderer *)userdata, acquired);
+    if (acquired) {
+        GX2D_RestorePass((GX2DRenderer *)userdata);
+    }
 }
 
 static bool GX2D_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
@@ -180,6 +226,13 @@ static void GX2D_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(r->windows[i].swap);
     }
     GX2D_Free(r->ubo_ring);
+    FreeNullResources(r);
+    /* leave our context state before freeing it: the GPU shadows into whichever is current */
+    if (GX2D_GpuUsable() && r->vdata->outputs[WIIU_OUTPUT_TV].context) {   /* not while exiting: GX2 never returns */
+        GX2SetContextState(r->vdata->outputs[WIIU_OUTPUT_TV].context);
+        GX2D_DrawDone();
+    }
+    free(r->ctx);
     SDL_free(r->deferred);
     for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
         SDL_free(r->cmdbufs[i].downloads);
@@ -339,6 +392,7 @@ static SDL_GPUCommandBuffer *GX2D_AcquireCommandBuffer(SDL_GPURenderer *driverDa
             GX2D_RingInvalidateRegion(r);   /* back to per-region mode: invalidate what was already used */
         }
         r->ubo_perpush_inval = perpush;
+        r->flip_viewport = SDL_GetHintBoolean("SDL_GPU_GX2_FLIP_VIEWPORT", true);
         r->ubo_mode = perpush ? 0 : (m && SDL_strcmp(m, "region") == 0 ? 1 : 2);
     }
     for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
@@ -611,8 +665,8 @@ static bool GX2D_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTextu
     if ((usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) && (comp || depth || cm != GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A))) {
         return false;   /* no write swizzle: only formats in RGBA order */
     }
-    if (usage & (SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
-                 SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
+    if (usage & (SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
+                 SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE)) {
         return false;
     }
     (void)type;
@@ -696,30 +750,6 @@ static void GX2D_EndComputePass(SDL_GPUCommandBuffer *cb)
     (void)cb;
 }
 
-static void GX2D_BindVertexStorageTextures(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUTexture *const *t, Uint32 n)
-{
-    (void)cb; (void)s; (void)t; (void)n;
-    GX2D_UNSUPPORTED_LOG("storage textures");
-}
-
-static void GX2D_BindVertexStorageBuffers(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUBuffer *const *b, Uint32 n)
-{
-    (void)cb; (void)s; (void)b; (void)n;
-    GX2D_UNSUPPORTED_LOG("storage buffers");
-}
-
-static void GX2D_BindFragmentStorageTextures(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUTexture *const *t, Uint32 n)
-{
-    (void)cb; (void)s; (void)t; (void)n;
-    GX2D_UNSUPPORTED_LOG("storage textures");
-}
-
-static void GX2D_BindFragmentStorageBuffers(SDL_GPUCommandBuffer *cb, Uint32 s, SDL_GPUBuffer *const *b, Uint32 n)
-{
-    (void)cb; (void)s; (void)b; (void)n;
-    GX2D_UNSUPPORTED_LOG("storage buffers");
-}
-
 static void GX2D_DrawPrimitivesIndirect(SDL_GPUCommandBuffer *cb, SDL_GPUBuffer *b, Uint32 o, Uint32 n)
 {
     (void)cb; (void)b; (void)o; (void)n;
@@ -785,6 +815,7 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "GX2 uniform ring: %d x %u KiB", GX2D_UBO_REGIONS, (unsigned)(r->ubo_region_size / 1024));
     r->frames_in_flight = 2;
     r->point_size = 1.0f;
+    GX2InitSampler(&r->storage_sampler, GX2_TEX_CLAMP_MODE_CLAMP, GX2_TEX_XY_FILTER_MODE_POINT);
     r->ubo_ring = GX2D_Alloc(GX2D_UBO_REGIONS * r->ubo_region_size, GX2_UNIFORM_BLOCK_ALIGNMENT);
     if (!r->ubo_ring) {
         SDL_SetError("SDL_gpu/GX2: out of memory for the uniform ring buffer");
@@ -793,6 +824,16 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
         SDL_free(result);
         return NULL;
     }
+    r->ctx = (GX2ContextState *)memalign(GX2_CONTEXT_STATE_ALIGNMENT, sizeof(GX2ContextState)); /* not SDL_memalign, as in the video driver */
+    if (!r->ctx) {
+        SDL_SetError("SDL_gpu/GX2: out of memory for the context state");
+        GX2D_Free(r->ubo_ring);
+        g_gx2d_vdata = NULL;
+        SDL_free(r);
+        SDL_free(result);
+        return NULL;
+    }
+    GX2SetupContextStateEx(r->ctx, TRUE);
     GX2D_RingInvalidateRegion(r);
     for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
         r->cmdbufs[i].r = r;
