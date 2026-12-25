@@ -228,9 +228,9 @@ static void GX2D_DestroyDevice(SDL_GPUDevice *device)
     GX2D_Free(r->ubo_ring);
     FreeNullResources(r);
     /* leave our context state before freeing it: the GPU shadows into whichever is current */
-    if (r->vdata->outputs[WIIU_OUTPUT_TV].context) {
+    if (GX2D_GpuUsable() && r->vdata->outputs[WIIU_OUTPUT_TV].context) {   /* not while exiting: GX2 never returns */
         GX2SetContextState(r->vdata->outputs[WIIU_OUTPUT_TV].context);
-        GX2DrawDone();
+        GX2D_DrawDone();
     }
     free(r->ctx);
     SDL_free(r->deferred);
