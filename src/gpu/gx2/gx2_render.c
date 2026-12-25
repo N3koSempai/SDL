@@ -289,6 +289,8 @@ static void SetDefaultState(GX2DCommandBuffer *cb)
     GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, FALSE, FALSE);
 }
 
+static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUGraphicsPipeline *pipeline);
+
 static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUColorTargetInfo *colors,
                                  Uint32 num_colors, const SDL_GPUDepthStencilTargetInfo *ds)
 {
@@ -396,8 +398,8 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
 }
 
 /* The foreground came back while a render pass was open (the application processed events inside it). The video
- * driver has made its own context current; ours was shadowed by the GPU, so loading it brings the whole pass state
- * back, including the SET_RESOURCE packets written by hand. Only what lived in MEM1 has a new address. */
+ * driver has made its own context current; ours was shadowed by the GPU, so loading it brings the pass state back.
+ * The pipeline and its bindings are emitted again anyway, and what lived in MEM1 has a new address. */
 void GX2D_RestorePass(GX2DRenderer *r)
 {
     GX2DCommandBuffer *cb = r->pass_cb;
@@ -425,15 +427,9 @@ void GX2D_RestorePass(GX2DRenderer *r)
         GX2InitDepthBufferRegs(&cb->pass_dbuf);
         GX2SetDepthBuffer(&cb->pass_dbuf);
     }
-    /* sampled textures may have lived in MEM1 too: emit them again with their current address */
-    cb->vsamp_dirty = cb->fsamp_dirty = true;
-    for (int i = 0; i < GX2D_MAX_STORAGE; i++) {
-        if (cb->vstex[i] && cb->vstex[i]->in_mem1) {
-            cb->vstorage_dirty = true;
-        }
-        if (cb->fstex[i] && cb->fstex[i]->in_mem1) {
-            cb->fstorage_dirty = true;
-        }
+    /* marks vertex buffers, uniforms, samplers and storage as pending: the next draw emits them */
+    if (cb->pipeline) {
+        GX2D_BindGraphicsPipeline((SDL_GPUCommandBuffer *)cb, (SDL_GPUGraphicsPipeline *)cb->pipeline);
     }
 }
 
