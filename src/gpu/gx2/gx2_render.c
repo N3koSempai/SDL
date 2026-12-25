@@ -291,6 +291,21 @@ static void SetDefaultState(GX2DCommandBuffer *cb)
 
 static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUGraphicsPipeline *pipeline);
 
+/* The viewport and the scissor are remembered so that GX2D_RestorePass can emit them again. */
+static void EmitViewport(GX2DCommandBuffer *cb, float x, float y, float w, float h, float near_z, float far_z)
+{
+    const float v[6] = { x, y, w, h, near_z, far_z };
+    SDL_memcpy(cb->viewport, v, sizeof(v));
+    GX2SetViewport(x, y, w, h, near_z, far_z);
+}
+
+static void EmitScissor(GX2DCommandBuffer *cb, Uint32 x, Uint32 y, Uint32 w, Uint32 h)
+{
+    const Uint32 s[4] = { x, y, w, h };
+    SDL_memcpy(cb->scissor, s, sizeof(s));
+    GX2SetScissor(x, y, w, h);
+}
+
 static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUColorTargetInfo *colors,
                                  Uint32 num_colors, const SDL_GPUDepthStencilTargetInfo *ds)
 {
@@ -375,11 +390,11 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
         GX2SetDepthBuffer(&dbuf);
     }
     if (cb->r->flip_viewport) {   /* see GX2D_SetViewport */
-        GX2SetViewport(0.0f, (float)h, (float)w, -(float)h, 0.0f, 1.0f);
+        EmitViewport(cb, 0.0f, (float)h, (float)w, -(float)h, 0.0f, 1.0f);
     } else {
-        GX2SetViewport(0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f);
+        EmitViewport(cb, 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f);
     }
-    GX2SetScissor(0, 0, w, h);
+    EmitScissor(cb, 0, 0, w, h);
     GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
     SetDefaultState(cb);
     cb->rt_w = w;
@@ -399,7 +414,8 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
 
 /* The foreground came back while a render pass was open (the application processed events inside it). The video
  * driver has made its own context current; ours was shadowed by the GPU, so loading it brings the pass state back.
- * The pipeline and its bindings are emitted again anyway, and what lived in MEM1 has a new address. */
+ * The viewport, the scissor, the pipeline and its bindings are emitted again anyway, and what lived in MEM1 has a new
+ * address. */
 void GX2D_RestorePass(GX2DRenderer *r)
 {
     GX2DCommandBuffer *cb = r->pass_cb;
@@ -427,6 +443,8 @@ void GX2D_RestorePass(GX2DRenderer *r)
         GX2InitDepthBufferRegs(&cb->pass_dbuf);
         GX2SetDepthBuffer(&cb->pass_dbuf);
     }
+    EmitViewport(cb, cb->viewport[0], cb->viewport[1], cb->viewport[2], cb->viewport[3], cb->viewport[4], cb->viewport[5]);
+    EmitScissor(cb, cb->scissor[0], cb->scissor[1], cb->scissor[2], cb->scissor[3]);
     /* marks vertex buffers, uniforms, samplers and storage as pending: the next draw emits them */
     if (cb->pipeline) {
         GX2D_BindGraphicsPipeline((SDL_GPUCommandBuffer *)cb, (SDL_GPUGraphicsPipeline *)cb->pipeline);
@@ -518,25 +536,25 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
 /* Viewport without any flip: for the driver's own shaders (blit), which were converted for GX2's native +Y-down-in-shader layout. */
 static void GX2D_SetViewportRaw(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUViewport *v)
 {
-    (void)commandBuffer;
-    GX2SetViewport(v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
+    EmitViewport((GX2DCommandBuffer *)commandBuffer, v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
 }
 
 /* SDL_gpu's NDC has +Y up and its viewport origin is the top-left corner. Shaders converted by wiiu-shaderc are mirrored in Y
  * (--flip-vert-y), so the viewport is mirrored back here, as SDL's Vulkan backend does with a negative height. */
 static void GX2D_SetViewport(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUViewport *v)
 {
-    if (((GX2DCommandBuffer *)commandBuffer)->r->flip_viewport) {
-        GX2SetViewport(v->x, v->y + v->h, v->w, -v->h, v->min_depth, v->max_depth);
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    if (cb->r->flip_viewport) {
+        EmitViewport(cb, v->x, v->y + v->h, v->w, -v->h, v->min_depth, v->max_depth);
     } else {
-        GX2SetViewport(v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
+        EmitViewport(cb, v->x, v->y, v->w, v->h, v->min_depth, v->max_depth);
     }
 }
 
 static void GX2D_SetScissor(SDL_GPUCommandBuffer *commandBuffer, const SDL_Rect *s)
 {
-    (void)commandBuffer;
-    GX2SetScissor((uint32_t)SDL_max(0, s->x), (uint32_t)SDL_max(0, s->y), (uint32_t)SDL_max(0, s->w), (uint32_t)SDL_max(0, s->h));
+    EmitScissor((GX2DCommandBuffer *)commandBuffer, (Uint32)SDL_max(0, s->x), (Uint32)SDL_max(0, s->y), (Uint32)SDL_max(0, s->w),
+                (Uint32)SDL_max(0, s->h));
 }
 
 static void GX2D_SetBlendConstants(SDL_GPUCommandBuffer *commandBuffer, SDL_FColor c)

@@ -227,6 +227,8 @@ struct GX2DCommandBuffer
     bool vstorage_dirty, fstorage_dirty;
     GX2DUniformSlot vubo[GX2D_MAX_STAGE_UBO], fubo[GX2D_MAX_STAGE_UBO];
     Uint32 rt_w, rt_h;
+    float viewport[6];         /* last GX2SetViewport of the pass (x, y, w, h, near, far), already flipped */
+    Uint32 scissor[4];         /* last GX2SetScissor of the pass (x, y, w, h) */
     /* targets of the open render pass, to bind them again if the foreground changes inside it */
     GX2DTexture *pass_color[MAX_COLOR_TARGET_BINDINGS], *pass_depth;
     GX2ColorBuffer pass_cbuf[MAX_COLOR_TARGET_BINDINGS];
