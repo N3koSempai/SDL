@@ -1801,6 +1801,7 @@ void scenes_init(void)
 }
 
 #include "scenes_ext.c"
+#include "scenes_storage.c"
 
 void scenes_run_all(void)
 {
@@ -1831,5 +1832,6 @@ void scenes_run_all(void)
     sc_copies();
     sc_fences();
     scenes_run_ext();
+    sc_storage();
     sc_errors();
 }
