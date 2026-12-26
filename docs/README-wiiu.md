@@ -196,8 +196,10 @@ Compute:
   inside the dispatch. To update data, read it from another binding, or use a
   second dispatch. Parts of a buffer that a dispatch does not write keep their
   contents, unless it was cycled.
-* No atomics. Shared memory and barriers are limited by the compiler (see its
-  README) and have not been tested with this driver.
+* No atomics. Shared memory and barriers work only as far as the compiler allows:
+  work groups of up to 64 invocations, each writing its own entry of the shared
+  array (see the README of the CafeGLSL `wiiu` branch). `gpu_suite` tests one
+  such case, with a group of 64.
 * Writable texture formats: all the ones SDL_gpu guarantees for storage, plus
   `R16G16_FLOAT`, `R32_UINT` and `R32G32B32A32_UINT`. The 8 and 16-bit integer
   and signed formats need our patch of the compiler.
