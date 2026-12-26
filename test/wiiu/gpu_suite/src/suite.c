@@ -31,6 +31,9 @@ void dump_results(const char *running)
         return;
     }
     int failed = 0, skipped = 0;
+#ifdef GPU_SUITE_BUILD_INFO
+    fprintf(f, "%s\n", GPU_SUITE_BUILD_INFO);
+#endif
     for (int i = 0; i < S.nres; i++) {
         const Result *r = &S.res[i];
         failed += !r->pass;

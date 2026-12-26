@@ -36,45 +36,6 @@
  *
  * Not implemented: simultaneous read-write of storage textures. */
 
-/* ---------- declarations that wut lacks ---------- */
-
-/* Layout and prototypes adapted from the wut fork github.com/lousyphreak/wut (zlib license: Copyright (c) 2015-present
- * devkitPro, wut Authors). The functions are exported by wut's libraries. */
-typedef struct GX2DComputeShader
-{
-    uint32_t regs[12];
-    uint32_t size;
-    void *program;
-    uint32_t uniformBlockCount;
-    GX2UniformBlock *uniformBlocks;
-    uint32_t uniformVarCount;
-    GX2UniformVar *uniformVars;
-    uint32_t initialValueCount;
-    GX2UniformInitialValue *initialValues;
-    uint32_t loopVarCount;
-    GX2LoopVar *loopVars;
-    uint32_t samplerVarCount;
-    GX2SamplerVar *samplerVars;
-    uint32_t workGroupSizeX, workGroupSizeY, workGroupSizeZ;
-    BOOL over64Mode;
-    uint32_t wavesPerSimd;
-    GX2RBuffer gx2rBuffer;
-} GX2DComputeShader;
-
-SDL_COMPILE_TIME_ASSERT(gx2d_compute_shader_size, sizeof(GX2DComputeShader) == 0x84);
-
-typedef struct GX2DDispatchParams
-{
-    uint32_t x, y, z, padding;
-} GX2DDispatchParams;
-
-void GX2SetComputeShader(const GX2DComputeShader *shader);
-void GX2SetComputeUniformBlock(uint32_t location, uint32_t size, const void *data);
-void GX2SetComputeTexture(const GX2Texture *texture, uint32_t unit);
-void GX2SetComputeSampler(const GX2Sampler *sampler, uint32_t id);
-void GX2SetShaderExportBuffer(void *buffer, uint32_t size);
-void GX2DispatchCompute(GX2DDispatchParams *params);
-
 #define GX2D_LAYOUT_BLOCK      15     /* uniform block with the compiler's resource layout table */
 #define GX2D_LAYOUT_SIZE       512    /* 16 bindings x 8 words */
 #define GX2D_MAX_RESOURCES     16
@@ -85,70 +46,12 @@ void GX2DispatchCompute(GX2DDispatchParams *params);
 struct GX2DComputePipeline
 {
     ComputePipelineCommonHeader common;   /* MUST be the first field */
-    void *header;                         /* relocated GFD header block: a GX2DComputeShader */
+    void *header;                         /* relocated GFD header block: a GX2ComputeShader */
     void *program;
     GX2DConstants constants;
 };
 
-/* ---------- loading the .gsh ---------- */
-
-/* GFD 7: a 32-byte file header and blocks with a 32-byte header. WUT's library only loads the graphics ones. */
-static bool FindComputeBlocks(const Uint8 *f, size_t size, const Uint8 **header, Uint32 *header_size, const Uint8 **program,
-                              Uint32 *program_size)
-{
-    const Uint32 *w = (const Uint32 *)f;
-    if (size < 32 || ((uintptr_t)f & 3) || w[0] != 0x47667832u /* Gfx2 */ || w[2] != 7) {
-        return false;
-    }
-    *header = NULL;
-    *program = NULL;
-    for (size_t off = w[1]; off <= size && size - off >= 32;) {
-        Uint32 b[8];
-        SDL_memcpy(b, f + off, sizeof(b));
-        const Uint32 head = b[1], type = b[4], data = b[5];
-        if (b[0] != 0x424c4b7bu /* BLK{ */ || head < 32 || head > size - off || data > size - off - head) {
-            return false;
-        }
-        if (type == 14 && !*header) {
-            *header = f + off + head;
-            *header_size = data;
-        } else if (type == 15 && !*program) {
-            *program = f + off + head;
-            *program_size = data;
-        } else if (type == 1) {
-            break;
-        }
-        off += (size_t)head + data;
-    }
-    return *header && *program && *header_size >= sizeof(GX2DComputeShader) + 40 && *program_size;
-}
-
-/* The last 40 bytes of the header block describe a list of the words that hold offsets into the block. */
-static bool RelocateHeader(Uint8 *h, Uint32 size)
-{
-    Uint32 r[10];
-    SDL_memcpy(r, h + size - 40, sizeof(r));
-    const Uint32 count = r[8], table = r[9] & 0xFFFFFu;
-    if (r[0] != 0x7d424c4bu /* }BLK */ || table > size || count > (size - table) / 4) {
-        return false;
-    }
-    for (Uint32 i = 0; i < count; i++) {
-        Uint32 at, value;
-        SDL_memcpy(&at, h + table + 4 * i, 4);
-        at &= 0xFFFFFu;
-        if (at > size - 4) {
-            return false;
-        }
-        SDL_memcpy(&value, h + at, 4);
-        const Uint32 tag = value & 0xFFF00000u, target = value & 0xFFFFFu;
-        if ((tag != 0xd0600000u && tag != 0xca700000u) || target >= size) {
-            return false;
-        }
-        value = (Uint32)(uintptr_t)h + target;
-        SDL_memcpy(h + at, &value, 4);
-    }
-    return true;
-}
+/* ---------- pipelines ---------- */
 
 static void FreeComputePipeline(GX2DRenderer *r, void *x)
 {
@@ -173,43 +76,30 @@ static SDL_GPUComputePipeline *GX2D_CreateComputePipeline(SDL_GPURenderer *drive
         GX2D_UNSUPPORTED("more than 16 resources in a compute pipeline");
         return NULL;
     }
-    /* the code may come from any address: the parser needs it aligned */
-    Uint8 *copy = (Uint8 *)SDL_malloc(ci->code_size ? ci->code_size : 1);
-    if (!copy) {
-        return NULL;
-    }
-    SDL_memcpy(copy, ci->code, ci->code_size);
-    const Uint8 *header, *program;
-    Uint32 header_size, program_size;
-    if (!FindComputeBlocks(copy, ci->code_size, &header, &header_size, &program, &program_size)) {
-        SDL_free(copy);
+    const void *file = ci->code;
+    if (GFDGetComputeShaderCount(file) < 1) {
         SDL_SetError("SDL_gpu/GX2: not a .gsh with a compute shader");
         return NULL;
     }
+    const uint32_t header_size = GFDGetComputeShaderHeaderSize(0, file), program_size = GFDGetComputeShaderProgramSize(0, file);
     struct GX2DComputePipeline *p = (struct GX2DComputePipeline *)SDL_calloc(1, sizeof(*p));
     if (p) {
         p->header = GX2D_Alloc(header_size, 0x40);
         p->program = GX2D_Alloc(program_size, GX2_SHADER_PROGRAM_ALIGNMENT);
     }
     if (!p || !p->header || !p->program) {
-        SDL_free(copy);
         if (p) {
             FreeComputePipeline(r, p);
         }
         SDL_SetError("SDL_gpu/GX2: out of memory for a compute shader");
         return NULL;
     }
-    SDL_memcpy(p->header, header, header_size);
-    SDL_memcpy(p->program, program, program_size);
-    SDL_free(copy);
-    if (!RelocateHeader((Uint8 *)p->header, header_size)) {
+    GX2ComputeShader *cs = (GX2ComputeShader *)p->header;
+    if (!GFDGetComputeShader(cs, p->program, 0, file)) {
+        SDL_SetError("SDL_gpu/GX2: could not read the compute shader from the .gsh (%s)", GFDGetLastErrorString());
         FreeComputePipeline(r, p);
-        SDL_SetError("SDL_gpu/GX2: bad relocation table in the compute shader");
         return NULL;
     }
-    GX2DComputeShader *cs = (GX2DComputeShader *)p->header;
-    cs->program = p->program;
-    cs->size = program_size;
     DCFlushRange(p->program, program_size);
     GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->program, program_size);
     if (!BuildConstantBlock(&p->constants, cs->uniformBlocks, cs->uniformBlockCount, cs->initialValues, cs->initialValueCount)) {
@@ -296,7 +186,7 @@ static void GX2D_BindComputeStorageBuffers(SDL_GPUCommandBuffer *commandBuffer, 
 static void GX2D_PushComputeUniformData(SDL_GPUCommandBuffer *commandBuffer, Uint32 slot, const void *data, Uint32 len)
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
-    const GX2DComputeShader *cs = cb->cpipeline ? (const GX2DComputeShader *)cb->cpipeline->header : NULL;
+    const GX2ComputeShader *cs = cb->cpipeline ? (const GX2ComputeShader *)cb->cpipeline->header : NULL;
     PushUniformBlock(cb, cb->cubo, cs ? cs->uniformBlocks : NULL, cs ? cs->uniformBlockCount : 0, slot, data, len);
 }
 
@@ -383,7 +273,7 @@ static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *commandBuffer, Uint32 x, 
     if (!p || !x || !y || !z || !GX2D_GpuUsable()) {
         return;
     }
-    const GX2DComputeShader *cs = (const GX2DComputeShader *)p->header;
+    const GX2ComputeShader *cs = (const GX2ComputeShader *)p->header;
 
     /* writable textures and buffers: a range of the export region each */
     const Uint32 nrwt = p->common.numReadWriteStorageTextures;
@@ -425,7 +315,7 @@ static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *commandBuffer, Uint32 x, 
         return;
     }
     Uint32 *layout = (Uint32 *)GX2D_RingAlloc(r, GX2D_LAYOUT_SIZE);
-    GX2DDispatchParams *params = (GX2DDispatchParams *)GX2D_RingAlloc(r, sizeof(*params));
+    GX2DispatchParams *params = (GX2DispatchParams *)GX2D_RingAlloc(r, sizeof(*params));
     if (!layout || !params) {
         return;
     }
@@ -523,9 +413,9 @@ static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *commandBuffer, Uint32 x, 
 
     /* the hardware launches waves of 64 lanes: larger work groups take several */
     const Uint32 lanes = cs->workGroupSizeX * cs->workGroupSizeY * cs->workGroupSizeZ;
-    params->x = x * ((lanes + 63u) / 64u);
-    params->y = y;
-    params->z = z;
+    params->groupCountX = x * ((lanes + 63u) / 64u);
+    params->groupCountY = y;
+    params->groupCountZ = z;
     params->padding = 0;
     /* the shader reads the dispatch parameters through the texture cache */
     GX2D_Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_TEXTURE), params, sizeof(*params));

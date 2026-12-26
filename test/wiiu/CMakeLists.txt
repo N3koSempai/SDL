@@ -89,4 +89,9 @@ if(SDL_WIIU_GPU_TEST_CEMU)
   target_compile_definitions(sdl3-wiiu-gpu PRIVATE GPU_SUITE_CEMU)
 endif()
 
+set(GPU_SUITE_BUILD_INFO "" CACHE STRING "Line written at the top of gpu_suite.txt: which code the build used")
+if(GPU_SUITE_BUILD_INFO)
+  target_compile_definitions(sdl3-wiiu-gpu PRIVATE "GPU_SUITE_BUILD_INFO=\"${GPU_SUITE_BUILD_INFO}\"")
+endif()
+
 wut_create_rpx(sdl3-wiiu-gpu)
