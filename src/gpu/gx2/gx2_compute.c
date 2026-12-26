@@ -389,6 +389,7 @@ static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *commandBuffer, Uint32 x, 
     const Uint32 nrwt = p->common.numReadWriteStorageTextures;
     GX2Surface staging[GX2D_MAX_STORAGE];
     Uint32 tbase[GX2D_MAX_STORAGE], tbytes[GX2D_MAX_STORAGE], tdwords[GX2D_MAX_STORAGE];
+    Uint32 tslices[GX2D_MAX_STORAGE], tpitch[GX2D_MAX_STORAGE];   /* slices written and bytes from one to the next */
     const Uint32 nrw = p->common.numReadWriteStorageBuffers;
     Uint32 base[GX2D_MAX_STORAGE], bytes[GX2D_MAX_STORAGE], total = 0;
     for (Uint32 i = 0; i < nrwt; i++) {
@@ -396,7 +397,14 @@ static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *commandBuffer, Uint32 x, 
         tbase[i] = total;
         tbytes[i] = StagingSurface(t, cb->crwtex[i].mip, &staging[i]);
         tdwords[i] = 0;
+        tslices[i] = 1;
+        tpitch[i] = (tbytes[i] + GX2D_EXPORT_ALIGN - 1u) & ~(GX2D_EXPORT_ALIGN - 1u);
         if (tbytes[i]) {
+            /* a 3D texture is written as a whole volume, as in the other backends: its only layer is 0 */
+            if (t->common.info.type == SDL_GPU_TEXTURETYPE_3D) {
+                tslices[i] = SDL_max(1u, t->common.info.layer_count_or_depth >> cb->crwtex[i].mip);
+                tbytes[i] = tpitch[i] * tslices[i];
+            }
             GX2SurfaceFormat gf;
             bool depth, comp, srgb;
             Uint32 bpp = 0;
@@ -438,10 +446,12 @@ static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *commandBuffer, Uint32 x, 
         if (!tbytes[i]) {
             continue;
         }
-        staging[i].image = region + tbase[i];
         if (!cb->crwtex[i].discard) {
-            GX2CopySurface(&cb->crwtex[i].tex->surface, cb->crwtex[i].mip, cb->crwtex[i].layer, &staging[i], 0, 0);
-            GX2D_Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, staging[i].image, tbytes[i]);
+            for (Uint32 s = 0; s < tslices[i]; s++) {
+                staging[i].image = region + tbase[i] + s * tpitch[i];
+                GX2CopySurface(&cb->crwtex[i].tex->surface, cb->crwtex[i].mip, tslices[i] > 1 ? s : cb->crwtex[i].layer, &staging[i], 0, 0);
+            }
+            GX2D_Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, region + tbase[i], tbytes[i]);
             surfaces = true;
         }
         cb->crwtex[i].discard = false;
@@ -489,10 +499,10 @@ static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *commandBuffer, Uint32 x, 
         layout[unit * 8 + 0] = __builtin_bswap32(tbase[i] / 4);
         layout[unit * 8 + 1] = __builtin_bswap32(tbytes[i] / 4);
         layout[unit * 8 + 2] = __builtin_bswap32(row);
-        layout[unit * 8 + 3] = __builtin_bswap32(row * staging[i].height);
+        layout[unit * 8 + 3] = __builtin_bswap32(tslices[i] > 1 ? tpitch[i] / 4 : row * staging[i].height);
         layout[unit * 8 + 4] = __builtin_bswap32(staging[i].width);
         layout[unit * 8 + 5] = __builtin_bswap32(staging[i].height);
-        layout[unit * 8 + 6] = __builtin_bswap32(1u);
+        layout[unit * 8 + 6] = __builtin_bswap32(tslices[i]);
     }
     for (Uint32 i = 0; i < nrw; i++, unit++) {
         layout[unit * 8 + 0] = __builtin_bswap32(base[i] / 4);
@@ -534,10 +544,17 @@ static void GX2D_DispatchCompute(SDL_GPUCommandBuffer *commandBuffer, Uint32 x, 
             continue;
         }
         GX2DTexture *t = cb->crwtex[i].tex;
-        GX2D_Invalidate(GX2_INVALIDATE_MODE_TEXTURE, staging[i].image, tbytes[i]);
-        GX2CopySurface(&staging[i], 0, 0, &t->surface, cb->crwtex[i].mip, cb->crwtex[i].layer);
+        GX2D_Invalidate(GX2_INVALIDATE_MODE_TEXTURE, region + tbase[i], tbytes[i]);
+        for (Uint32 s = 0; s < tslices[i]; s++) {
+            staging[i].image = region + tbase[i] + s * tpitch[i];
+            GX2CopySurface(&staging[i], 0, 0, &t->surface, cb->crwtex[i].mip, tslices[i] > 1 ? s : cb->crwtex[i].layer);
+        }
         GX2D_Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE), t->surface.image,
                         t->surface.imageSize);
+        if (t->surface.mipmaps) {   /* MarkTexDirty skips a texture it already has */
+            GX2D_Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE), t->surface.mipmaps,
+                            t->surface.mipmapSize);
+        }
         MarkTexDirty(cb, t);
         surfaces = true;
     }

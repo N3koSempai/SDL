@@ -196,9 +196,8 @@ Compute:
   samplers, read-only storage textures, read-only storage buffers, writable
   storage textures, writable storage buffers. This is not the per-set numbering
   of SDL_gpu's SPIR-V convention. Uniform blocks are numbered apart.
-* Writable storage textures were tested on 2D textures, first mip level only.
-  Mip levels, array layers and cube faces are untested. In a 3D texture a
-  dispatch can write only the one slice given by `layer`.
+* Writable storage textures work on mip levels, array layers and cube faces. A
+  3D texture is bound as a whole volume (`image3D`).
 * **A kernel cannot read what it writes:** a writable binding is write-only
   inside the dispatch. To update data, read it from another binding, or use a
   second dispatch. Parts of a buffer that a dispatch does not write keep their

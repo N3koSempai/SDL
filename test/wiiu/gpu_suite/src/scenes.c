@@ -1804,6 +1804,7 @@ void scenes_init(void)
 #include "scenes_ext.c"
 #include "scenes_storage.c"
 #include "scenes_compute.c"
+#include "scenes_subres.c"
 
 void scenes_run_all(void)
 {
@@ -1837,4 +1838,5 @@ void scenes_run_all(void)
     sc_storage();
     sc_errors();
     sc_compute();
+    sc_subres();
 }
