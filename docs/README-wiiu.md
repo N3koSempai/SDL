@@ -190,8 +190,15 @@ Compute:
   vertex and fragment shaders built with that branch too). `glslcompiler` and `wiiu-shaderc` only build vertex and pixel
   shaders: use `build-scripts/wiiu/build-computec.sh` (see its README).
 * Uniform buffers, sampled textures, read-only storage textures and buffers,
-  and writable storage buffers and textures work. Uniform block 15 is reserved
-  by the compiler.
+  and writable storage buffers and textures work. Uniform blocks 14 and 15 are
+  reserved by the compiler.
+* All resources of a kernel share one `binding` sequence, in this order:
+  samplers, read-only storage textures, read-only storage buffers, writable
+  storage textures, writable storage buffers. This is not the per-set numbering
+  of SDL_gpu's SPIR-V convention. Uniform blocks are numbered apart.
+* Writable storage textures were tested on 2D textures, first mip level only.
+  Mip levels, array layers and cube faces are untested. In a 3D texture a
+  dispatch can write only the one slice given by `layer`.
 * **A kernel cannot read what it writes:** a writable binding is write-only
   inside the dispatch. To update data, read it from another binding, or use a
   second dispatch. Parts of a buffer that a dispatch does not write keep their
