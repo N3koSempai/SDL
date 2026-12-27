@@ -291,14 +291,18 @@ static void EmitViewport(GX2DCommandBuffer *cb, float x, float y, float w, float
 {
     const float v[6] = { x, y, w, h, near_z, far_z };
     SDL_memcpy(cb->viewport, v, sizeof(v));
-    GX2SetViewport(x, y, w, h, near_z, far_z);
+    if (GX2D_GpuUsable()) {
+        GX2SetViewport(x, y, w, h, near_z, far_z);
+    }
 }
 
 static void EmitScissor(GX2DCommandBuffer *cb, Uint32 x, Uint32 y, Uint32 w, Uint32 h)
 {
     const Uint32 s[4] = { x, y, w, h };
     SDL_memcpy(cb->scissor, s, sizeof(s));
-    GX2SetScissor(x, y, w, h);
+    if (GX2D_GpuUsable()) {
+        GX2SetScissor(x, y, w, h);
+    }
 }
 
 /* The video driver allocates a new color buffer when the foreground comes back: refresh the wrapper of a swapchain texture. */
@@ -324,6 +328,10 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     cb->pipeline = NULL;
     cb->pass_num_colors = 0;
     cb->vb_dirty = true;
+    if (!GX2D_GpuUsable()) {
+        /* HOME released the foreground or is closing the application: recording GPU commands may never return */
+        return;
+    }
     cb->vsamp_dirty = cb->fsamp_dirty = true;
     SDL_zero(cb->vsamp);
     SDL_zero(cb->fsamp);
@@ -461,7 +469,7 @@ static void GX2D_EndRenderPass(SDL_GPUCommandBuffer *commandBuffer)
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     GX2DRenderer *r = cb->r;
     bool resolved = false;
-    for (Uint32 i = 0; i < cb->pass_num_colors; i++) {
+    for (Uint32 i = 0; i < cb->pass_num_colors && GX2D_GpuUsable(); i++) {
         GX2DTexture *dst = cb->pass_resolve[i];
         if (!dst || !cb->pass_color[i] || !cb->pass_color[i]->surface.image) {
             continue;
@@ -494,6 +502,10 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
     GX2DPipeline *p = (GX2DPipeline *)pipeline;
     if (!p) {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: BindGraphicsPipeline with a NULL pipeline (did its creation fail?)");
+        cb->pipeline = NULL;
+        return;
+    }
+    if (!GX2D_GpuUsable()) {
         cb->pipeline = NULL;
         return;
     }
@@ -594,14 +606,16 @@ static void GX2D_SetBlendConstants(SDL_GPUCommandBuffer *commandBuffer, SDL_FCol
     cb->blend_const[1] = c.g;
     cb->blend_const[2] = c.b;
     cb->blend_const[3] = c.a;
-    GX2SetBlendConstantColor(c.r, c.g, c.b, c.a);
+    if (GX2D_GpuUsable()) {
+        GX2SetBlendConstantColor(c.r, c.g, c.b, c.a);
+    }
 }
 
 static void GX2D_SetStencilReference(SDL_GPUCommandBuffer *commandBuffer, Uint8 ref)
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     cb->stencil_ref = ref;
-    if (cb->pipeline && cb->pipeline->has_depth && cb->pipeline->ds.enable_stencil_test) {
+    if (GX2D_GpuUsable() && cb->pipeline && cb->pipeline->has_depth && cb->pipeline->ds.enable_stencil_test) {
         const SDL_GPUDepthStencilState *d = &cb->pipeline->ds;
         GX2SetStencilMask(d->compare_mask, d->write_mask, ref, d->compare_mask, d->write_mask, ref);
     }
@@ -935,7 +949,7 @@ static void ApplyDrawState(GX2DCommandBuffer *cb)
 static void GX2D_DrawPrimitives(SDL_GPUCommandBuffer *commandBuffer, Uint32 nverts, Uint32 ninst, Uint32 first_vertex, Uint32 first_instance)
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
-    if (!cb->pipeline) {
+    if (!cb->pipeline || !GX2D_GpuUsable()) {
         return;
     }
     if (cb->first_instance != first_instance) {
@@ -950,7 +964,7 @@ static void GX2D_DrawIndexedPrimitives(SDL_GPUCommandBuffer *commandBuffer, Uint
                                        Sint32 vertex_offset, Uint32 first_instance)
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
-    if (!cb->pipeline || !cb->ibuf) {
+    if (!cb->pipeline || !cb->ibuf || !GX2D_GpuUsable()) {
         return;
     }
     if (cb->first_instance != first_instance) {

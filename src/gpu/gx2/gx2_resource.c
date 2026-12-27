@@ -962,6 +962,9 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
                                  const SDL_GPUTextureRegion *dst, bool cycle)
 {
     (void)cycle;
+    if (!GX2D_GpuUsable()) {
+        return;
+    }
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     GX2DRenderer *r = cb->r;
     GX2DTexture *t = (GX2DTexture *)dst->texture;
@@ -1112,6 +1115,9 @@ static void GX2D_CopyTextureToTexture(SDL_GPUCommandBuffer *commandBuffer, const
                                       const SDL_GPUTextureLocation *dst, Uint32 w, Uint32 h, Uint32 d, bool cycle)
 {
     (void)cycle;
+    if (!GX2D_GpuUsable()) {
+        return;
+    }
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     GX2DTexture *s = (GX2DTexture *)src->texture, *t = (GX2DTexture *)dst->texture;
     if (!s || !t) {
@@ -1252,6 +1258,9 @@ static void GX2D_DownloadFromTexture(SDL_GPUCommandBuffer *commandBuffer, const 
     }
     if (t->lost || !t->surface.image) {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: download of a texture that has no memory (MEM1 lost)");
+        return;
+    }
+    if (!GX2D_GpuUsable()) {
         return;
     }
     /* the whole level is copied to a linear surface and the rectangle is cropped when the submit completes */
