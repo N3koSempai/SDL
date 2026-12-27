@@ -341,10 +341,11 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
         cbufs[i].viewMip = colors[i].mip_level;
         cbufs[i].viewFirstSlice = colors[i].layer_or_depth_plane;
         cbufs[i].viewNumSlices = 1;
-        GX2InitColorBufferRegs(&cbufs[i]);
+        GX2D_InitColorBuffer(&cbufs[i], t->common.info.format);
         if (colors[i].load_op == SDL_GPU_LOADOP_CLEAR) {
-            GX2ClearColor(&cbufs[i], colors[i].clear_color.r, colors[i].clear_color.g, colors[i].clear_color.b,
-                          colors[i].clear_color.a);
+            const SDL_FColor *c = &colors[i].clear_color;
+            const bool bgra = GX2D_IsBGRA(t->common.info.format);   /* the clear ignores COMP_SWAP: swap here */
+            GX2ClearColor(&cbufs[i], bgra ? c->b : c->r, c->g, bgra ? c->r : c->b, c->a);
         }
         if (i == 0) {
             w = SDL_max(1u, t->surface.width >> colors[i].mip_level);
@@ -434,7 +435,7 @@ void GX2D_RestorePass(GX2DRenderer *r)
         }
         if (t->surface.image) {
             cb->pass_cbuf[i].surface.image = t->surface.image;
-            GX2InitColorBufferRegs(&cb->pass_cbuf[i]);
+            GX2D_InitColorBuffer(&cb->pass_cbuf[i], t->common.info.format);
             GX2SetColorBuffer(&cb->pass_cbuf[i], (GX2RenderTarget)i);
         }
     }
