@@ -252,6 +252,22 @@ static void Mem1ListRemove(GX2DRenderer *r, GX2DTexture *t)
     t->next_rt = NULL;
 }
 
+bool GX2D_IsBGRA(SDL_GPUTextureFormat format)
+{
+    return format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM || format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+/* A BGRA texture is an R8_G8_B8_A8 surface with blue in its first byte. The component map of the texture view reads it that way,
+ * but GX2 has no such format for color buffers, so the hardware is told to swap on write: CB_COLOR_INFO (regs[1]), field
+ * COMP_SWAP (bits 17:16), SWAP_ALT (AMD R6xx 3D register reference). Every color buffer must be set up through this. */
+void GX2D_InitColorBuffer(GX2ColorBuffer *cbuf, SDL_GPUTextureFormat format)
+{
+    GX2InitColorBufferRegs(cbuf);
+    if (GX2D_IsBGRA(format)) {
+        cbuf->regs[1] = (cbuf->regs[1] & ~(3u << 16)) | (1u << 16);
+    }
+}
+
 static void InitViews(GX2DTexture *t, uint32_t comp)
 {
     SDL_zero(t->tex);
@@ -268,7 +284,7 @@ static void InitViews(GX2DTexture *t, uint32_t comp)
         t->color.viewMip = 0;
         t->color.viewFirstSlice = 0;
         t->color.viewNumSlices = 1;
-        GX2InitColorBufferRegs(&t->color);
+        GX2D_InitColorBuffer(&t->color, t->common.info.format);
     }
     if (t->is_depth_rt) {
         SDL_zero(t->depth);

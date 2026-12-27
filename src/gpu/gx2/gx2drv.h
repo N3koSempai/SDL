@@ -338,6 +338,8 @@ void *GX2D_RingAlloc(GX2DRenderer *r, Uint32 size);
 /* gx2_resource.c */
 void GX2D_QueueDownload(GX2DCommandBuffer *cb, const GX2DDownload *d);
 void GX2D_TextureTouched(GX2DCommandBuffer *cb, GX2DTexture *t);
+bool GX2D_IsBGRA(SDL_GPUTextureFormat format);
+void GX2D_InitColorBuffer(GX2ColorBuffer *cbuf, SDL_GPUTextureFormat format);
 bool GX2D_FormatInfo(SDL_GPUTextureFormat f, GX2SurfaceFormat *out, bool *is_depth, Uint32 *bpp_or_blockbytes,
                      bool *compressed, int *bytes_swap, uint32_t *comp, bool *srgb);
 void GX2D_Mem1Lost(GX2DRenderer *r, bool acquired);
