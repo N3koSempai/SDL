@@ -663,10 +663,15 @@ static bool GX2D_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTextu
     if (depth && (usage & ~(SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))) {
         return false;
     }
-    /* color targets: RGBA order, or BGRA, which the color buffer can swap on write (GX2D_InitColorBuffer) */
+    /* Color targets. The color buffer writes the channels in their natural order, so this needs a format that is sampled the same way:
+     * RGBA, one and two channels (R, RG), BGRA (swapped on write, GX2D_InitColorBuffer) and R11G11B10. Not A8, whose channel is
+     * the first one in memory, nor B5G6R5. */
     if ((usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) && (comp || depth ||
         (cm != GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A) &&
-         format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM && format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB))) {
+         cm != GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_0, GX2_SQ_SEL_0, GX2_SQ_SEL_1) &&
+         cm != GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_0, GX2_SQ_SEL_1) &&
+         format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM && format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB &&
+         format != SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT))) {
         return false;
     }
     if ((usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE) ||
