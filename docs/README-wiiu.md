@@ -150,9 +150,14 @@ released and regained from the event pump on that thread.
 * Read-only storage buffers and storage textures work in vertex and fragment
   shaders; see "Read-only storage" below.
 * Compute passes work, with limits; see "Compute" below.
+* MSAA (2x, 4x, 8x) for color and depth targets, resolved with the
+  `RESOLVE` / `RESOLVE_AND_STORE` store ops. Not for integer formats.
+  Multisample targets take that many times the memory: a 720p RGBA8 target
+  with its depth buffer at 4x is about 28 MB, most of MEM1, and what does not
+  fit goes to MEM2.
 * Not supported (the call fails with an explicit `SDL_GetError()` message, it
-  never hangs): MSAA textures and
-  pipelines; cubemap arrays;
+  never hangs): multisample textures
+  other than a plain 2D image; cubemap arrays;
   `SDL_CancelGPUCommandBuffer`; copies between textures of different formats,
   partial copies of depth textures and downloads of depth textures; present
   modes other than VSYNC and IMMEDIATE; swapchain compositions other than SDR;
