@@ -695,6 +695,18 @@ static SDL_GPUShader *GX2D_CreateShader(SDL_GPURenderer *driverData, const SDL_G
             return NULL;
         }
         GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, sh->program, ps);
+        /* CafeGLSL v1.0.0-rc1 fills cb_shader_control as if it were CB_COLOR_CONTROL, which enables targets 0 and 1 at most (fixed
+         * upstream in Exzap/CafeGLSL#16, not released yet). It is CB_SHADER_CONTROL: one enable bit per color target the shader
+         * writes, taken here from cb_shader_mask (four bits per target). */
+        uint32_t targets = 0;
+        for (uint32_t i = 0; i < 8; i++) {
+            if ((sh->ps->regs.cb_shader_mask >> (4 * i)) & 0xF) {
+                targets |= 1u << i;
+            }
+        }
+        if (targets) {
+            sh->ps->regs.cb_shader_control = targets;
+        }
         for (uint32_t i = 0; i < sh->ps->uniformBlockCount; i++) {
             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "GX2 PS ubo[%u] '%s' offset=%u size=%u", (unsigned)i, sh->ps->uniformBlocks[i].name,
                         (unsigned)sh->ps->uniformBlocks[i].offset, (unsigned)sh->ps->uniformBlocks[i].size);
