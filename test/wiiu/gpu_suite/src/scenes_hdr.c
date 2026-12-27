@@ -7,9 +7,13 @@
 #define F32 SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT
 #define F11 SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT
 
-/* Samples src at exposure 0.25 into ldr and checks its centre. */
-static void hdr_expect(SDL_GPUTexture *src, SDL_GPUTexture *ldr, int r, int g, int b)
+/* Samples src at exposure 0.25 into an RGBA8 target and checks its centre. Each test keeps its own target: it is its thumbnail. */
+static void hdr_expect(SDL_GPUTexture *src, int r, int g, int b)
 {
+    SDL_GPUTexture *ldr = mk_rt(16, 16, RGBA, 0);
+    if (!ldr) {
+        return;
+    }
     SDL_GPUGraphicsPipeline *p = tex_pipe(g_tex_fs, false);
     VtxTex v[6];
     tex_quad_verts(v, -1, -1, 1, 1, 0, 0, 1, 1);
@@ -83,7 +87,7 @@ static void hdr_draw(SDL_GPUTexture *rt, SDL_GPUTextureFormat fmt, float r, floa
     SDL_ReleaseGPUGraphicsPipeline(S.dev, p);
 }
 
-static void hdr_format(const char *name, SDL_GPUTextureFormat fmt, SDL_GPUTexture *ldr)
+static void hdr_format(const char *name, SDL_GPUTextureFormat fmt)
 {
     const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
 
@@ -98,22 +102,22 @@ static void hdr_format(const char *name, SDL_GPUTextureFormat fmt, SDL_GPUTextur
         return;
     }
     hdr_clear(rt, 2.0f, 3.0f, 0.5f);
-    hdr_expect(rt, ldr, 128, 191, 32);
+    hdr_expect(rt, 128, 191, 32);
 
     begin_test("HDR %s DRAW", name);
     hdr_clear(rt, 0, 0, 0);
     hdr_draw(rt, fmt, 3.0f, 0.5f, 2.0f, 1.0f, 0, 1);
-    hdr_expect(rt, ldr, 191, 32, 128);
+    hdr_expect(rt, 191, 32, 128);
 
     begin_test("HDR %s ADDITIVE BLEND", name);
     hdr_clear(rt, 0, 0, 0);
     hdr_draw(rt, fmt, 0.75f, 1.0f, 0.5f, 1.0f, 1, 3);   /* (2.25, 3.0, 1.5) */
-    hdr_expect(rt, ldr, 143, 191, 96);
+    hdr_expect(rt, 143, 191, 96);
 
     begin_test("HDR %s ALPHA BLEND", name);
     hdr_clear(rt, 4.0f, 0, 0);
     hdr_draw(rt, fmt, 0, 0, 3.0f, 0.5f, 2, 1);          /* (2.0, 0, 1.5) */
-    hdr_expect(rt, ldr, 128, 0, 96);
+    hdr_expect(rt, 128, 0, 96);
 
     begin_test("HDR %s COPY", name);
     hdr_clear(rt, 1.5f, 2.5f, 3.5f);
@@ -129,7 +133,7 @@ static void hdr_format(const char *name, SDL_GPUTextureFormat fmt, SDL_GPUTextur
         SDL_EndGPUCopyPass(cp);
         submit_wait(cb);
     }
-    hdr_expect(rt2, ldr, 96, 159, 223);
+    hdr_expect(rt2, 96, 159, 223);
 
     begin_test("HDR %s BLIT", name);
     hdr_clear(rt, 3.5f, 1.5f, 2.5f);
@@ -146,7 +150,7 @@ static void hdr_format(const char *name, SDL_GPUTextureFormat fmt, SDL_GPUTextur
         SDL_BlitGPUTexture(cb, &bi);
         submit_wait(cb);
     }
-    hdr_expect(rt2, ldr, 223, 96, 159);
+    hdr_expect(rt2, 223, 96, 159);
 
     SDL_ReleaseGPUTexture(S.dev, rt);
     SDL_ReleaseGPUTexture(S.dev, rt2);
@@ -155,7 +159,7 @@ static void hdr_format(const char *name, SDL_GPUTextureFormat fmt, SDL_GPUTextur
 /* R11G11B10_UFLOAT, red in the low bits: 2.0 = 0x400 and 3.0 = 0x420 (11 bits), 0.5 = 0x1C0 (10 bits). */
 #define F11_PIXEL (0x400u | (0x420u << 11) | (0x1C0u << 22))
 
-static void hdr_packed_layout(SDL_GPUTexture *ldr)
+static void hdr_packed_layout(void)
 {
     begin_test("HDR R11G11B10 UPLOADED BITS");
     if (!SDL_GPUTextureSupportsFormat(S.dev, F11, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER)) {
@@ -168,7 +172,7 @@ static void hdr_packed_layout(SDL_GPUTexture *ldr)
     }
     SDL_GPUTexture *tex = mk_tex(4, 4, F11, 1, data, sizeof(data));
     if (tex) {
-        hdr_expect(tex, ldr, 128, 191, 32);
+        hdr_expect(tex, 128, 191, 32);
         SDL_ReleaseGPUTexture(S.dev, tex);
     }
 
@@ -189,15 +193,10 @@ static void hdr_packed_layout(SDL_GPUTexture *ldr)
 
 static void sc_hdr(void)
 {
-    SDL_GPUTexture *ldr = mk_rt(16, 16, RGBA, 0);
-    if (!ldr) {
-        return;
-    }
-    hdr_format("RGBA16F", F16, ldr);
-    hdr_format("RGBA32F", F32, ldr);
-    hdr_format("R11G11B10", F11, ldr);
-    hdr_packed_layout(ldr);
-    SDL_ReleaseGPUTexture(S.dev, ldr);
+    hdr_format("RGBA16F", F16);
+    hdr_format("RGBA32F", F32);
+    hdr_format("R11G11B10", F11);
+    hdr_packed_layout();
 }
 
 #undef RGBA
