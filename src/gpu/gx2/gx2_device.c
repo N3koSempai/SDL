@@ -684,9 +684,19 @@ static bool GX2D_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTextu
 
 static bool GX2D_SupportsSampleCount(SDL_GPURenderer *driverData, SDL_GPUTextureFormat format, SDL_GPUSampleCount c)
 {
-    (void)driverData;
-    (void)format;
-    return c == SDL_GPU_SAMPLECOUNT_1;   /* MSAA: not implemented yet */
+    if (c == SDL_GPU_SAMPLECOUNT_1) {
+        return true;
+    }
+    /* multisample: the formats that can be color or depth targets and can be resolved (not the integer ones) */
+    GX2SurfaceFormat f;
+    bool depth, comp, srgb;
+    Uint32 bpp;
+    int sw;
+    uint32_t cm;
+    if (!GX2D_FormatInfo(format, &f, &depth, &bpp, &comp, &sw, &cm, &srgb) || comp || (f & 0x300) == 0x100 || (f & 0x300) == 0x300) {
+        return false;
+    }
+    return depth || GX2D_SupportsTextureFormat(driverData, format, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
 }
 
 /* ---------- indirect draws and dispatches ---------- */

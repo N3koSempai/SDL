@@ -148,6 +148,8 @@ typedef struct GX2DTexture
     bool is_swapchain;            /* wraps the color buffer of an output: not freed */
     int bytes_swap;               /* 0, 2 or 4: per-component byteswap on upload/download */
     Uint32 layers;                /* layer_count (array/cube) or depth (3D) */
+    void *aa_buf;                 /* multisample color targets: the auxiliary buffer (MEM2), NULL otherwise */
+    uint32_t aa_size;
     struct GX2DTexture *next_rt;  /* list of RTs in MEM1 (for the HOME listener) */
 } GX2DTexture;
 
@@ -252,6 +254,8 @@ struct GX2DCommandBuffer
     Uint32 scissor[4];         /* last GX2SetScissor of the pass (x, y, w, h) */
     /* targets of the open render pass, to bind them again if the foreground changes inside it */
     GX2DTexture *pass_color[MAX_COLOR_TARGET_BINDINGS], *pass_depth;
+    GX2DTexture *pass_resolve[MAX_COLOR_TARGET_BINDINGS];   /* resolved into at the end of the pass, or NULL */
+    Uint32 pass_resolve_mip[MAX_COLOR_TARGET_BINDINGS], pass_resolve_layer[MAX_COLOR_TARGET_BINDINGS];
     GX2ColorBuffer pass_cbuf[MAX_COLOR_TARGET_BINDINGS];
     GX2DepthBuffer pass_dbuf;
     Uint32 pass_num_colors;

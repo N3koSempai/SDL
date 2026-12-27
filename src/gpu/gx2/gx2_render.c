@@ -157,11 +157,6 @@ static SDL_GPUGraphicsPipeline *GX2D_CreateGraphicsPipeline(SDL_GPURenderer *dri
         SDL_free(p);
         return NULL;
     }
-    if (ci->multisample_state.sample_count != SDL_GPU_SAMPLECOUNT_1) {
-        GX2D_UNSUPPORTED("MSAA in pipelines");
-        SDL_free(p);
-        return NULL;
-    }
     p->rast = ci->rasterizer_state;
     p->ds = ci->depth_stencil_state;
     p->has_depth = ci->target_info.has_depth_stencil_target;
@@ -306,6 +301,16 @@ static void EmitScissor(GX2DCommandBuffer *cb, Uint32 x, Uint32 y, Uint32 w, Uin
     GX2SetScissor(x, y, w, h);
 }
 
+/* The video driver allocates a new color buffer when the foreground comes back: refresh the wrapper of a swapchain texture. */
+static void RefreshSwapchain(GX2DRenderer *r, GX2DTexture *t)
+{
+    for (Uint32 k = 0; t->is_swapchain && k < r->num_windows; k++) {
+        if (r->windows[k].swap == t) {
+            t->surface = r->vdata->outputs[r->windows[k].output].color_buffer.surface;
+        }
+    }
+}
+
 static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUColorTargetInfo *colors,
                                  Uint32 num_colors, const SDL_GPUDepthStencilTargetInfo *ds)
 {
@@ -317,6 +322,7 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     Uint32 w = 0, h = 0;
 
     cb->pipeline = NULL;
+    cb->pass_num_colors = 0;
     cb->vb_dirty = true;
     cb->vsamp_dirty = cb->fsamp_dirty = true;
     SDL_zero(cb->vsamp);
@@ -404,6 +410,10 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     for (Uint32 i = 0; i < num_colors; i++) {
         cb->pass_color[i] = (GX2DTexture *)colors[i].texture;
         cb->pass_cbuf[i] = cbufs[i];
+        const bool resolve = colors[i].store_op == SDL_GPU_STOREOP_RESOLVE || colors[i].store_op == SDL_GPU_STOREOP_RESOLVE_AND_STORE;
+        cb->pass_resolve[i] = resolve ? (GX2DTexture *)colors[i].resolve_texture : NULL;
+        cb->pass_resolve_mip[i] = colors[i].resolve_mip_level;
+        cb->pass_resolve_layer[i] = colors[i].resolve_layer;
     }
     cb->pass_num_colors = num_colors;
     cb->pass_depth = have_depth ? (GX2DTexture *)ds->texture : NULL;
@@ -426,13 +436,7 @@ void GX2D_RestorePass(GX2DRenderer *r)
     GX2SetContextState(r->ctx);
     for (Uint32 i = 0; i < cb->pass_num_colors; i++) {
         GX2DTexture *t = cb->pass_color[i];
-        if (t->is_swapchain) {   /* the video driver allocated a new color buffer: refresh the wrapper */
-            for (Uint32 k = 0; k < r->num_windows; k++) {
-                if (r->windows[k].swap == t) {
-                    t->surface = r->vdata->outputs[r->windows[k].output].color_buffer.surface;
-                }
-            }
-        }
+        RefreshSwapchain(r, t);
         if (t->surface.image) {
             cb->pass_cbuf[i].surface.image = t->surface.image;
             GX2D_InitColorBuffer(&cb->pass_cbuf[i], t->common.info.format);
@@ -455,8 +459,33 @@ void GX2D_RestorePass(GX2DRenderer *r)
 static void GX2D_EndRenderPass(SDL_GPUCommandBuffer *commandBuffer)
 {
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    GX2DRenderer *r = cb->r;
+    bool resolved = false;
+    for (Uint32 i = 0; i < cb->pass_num_colors; i++) {
+        GX2DTexture *dst = cb->pass_resolve[i];
+        if (!dst || !cb->pass_color[i] || !cb->pass_color[i]->surface.image) {
+            continue;
+        }
+        RefreshSwapchain(r, dst);
+        if (!dst->surface.image) {
+            continue;
+        }
+        GX2ResolveAAColorBuffer(&cb->pass_cbuf[i], &dst->surface, cb->pass_resolve_mip[i], cb->pass_resolve_layer[i]);
+        GX2D_Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE, dst->surface.image, dst->surface.imageSize);
+        if (dst->surface.mipmaps) {
+            GX2D_Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER | GX2_INVALIDATE_MODE_TEXTURE, dst->surface.mipmaps, dst->surface.mipmapSize);
+        }
+        if (!dst->is_swapchain) {
+            GX2D_TextureTouched(cb, dst);
+        }
+        resolved = true;
+    }
+    if (resolved) {
+        GX2SetContextState(r->ctx);   /* the resolve draws with its own state */
+    }
+    cb->pass_num_colors = 0;
     cb->pipeline = NULL;
-    cb->r->pass_cb = NULL;
+    r->pass_cb = NULL;
 }
 
 static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUGraphicsPipeline *pipeline)

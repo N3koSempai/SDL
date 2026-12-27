@@ -269,6 +269,14 @@ void GX2D_InitColorBuffer(GX2ColorBuffer *cbuf, SDL_GPUTextureFormat format)
     }
 }
 
+/* The auxiliary buffer of a multisample color target says where each sample of a pixel is stored: 0xCC is its cleared state. */
+static void ResetAABuffer(GX2DTexture *t)
+{
+    SDL_memset(t->aa_buf, 0xCC, t->aa_size);
+    DCFlushRange(t->aa_buf, t->aa_size);
+    GX2D_Invalidate(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_COLOR_BUFFER, t->aa_buf, t->aa_size);
+}
+
 static void InitViews(GX2DTexture *t, uint32_t comp)
 {
     SDL_zero(t->tex);
@@ -285,6 +293,8 @@ static void InitViews(GX2DTexture *t, uint32_t comp)
         t->color.viewMip = 0;
         t->color.viewFirstSlice = 0;
         t->color.viewNumSlices = 1;
+        t->color.aaBuffer = t->aa_buf;
+        t->color.aaSize = t->aa_size;
         GX2D_InitColorBuffer(&t->color, t->common.info.format);
     }
     if (t->is_depth_rt) {
@@ -311,8 +321,9 @@ static SDL_GPUTexture *GX2D_CreateTexture(SDL_GPURenderer *driverData, const SDL
         SDL_SetError("SDL_gpu/GX2: texture format not supported (%d)", (int)ci->format);
         return NULL;
     }
-    if (ci->sample_count != SDL_GPU_SAMPLECOUNT_1) {
-        GX2D_UNSUPPORTED("MSAA");
+    if (ci->sample_count != SDL_GPU_SAMPLECOUNT_1 &&
+        (ci->type != SDL_GPU_TEXTURETYPE_2D || ci->layer_count_or_depth > 1 || ci->num_levels > 1)) {
+        GX2D_UNSUPPORTED("multisample textures that are not a plain 2D image");
         return NULL;
     }
     if (ci->type == SDL_GPU_TEXTURETYPE_CUBE_ARRAY) {
@@ -343,7 +354,9 @@ static SDL_GPUTexture *GX2D_CreateTexture(SDL_GPURenderer *driverData, const SDL
     s->depth = (ci->type == SDL_GPU_TEXTURETYPE_CUBE) ? 6 : t->layers;
     s->mipLevels = ci->num_levels ? ci->num_levels : 1;
     s->format = gf;
-    s->aa = GX2_AA_MODE1X;
+    s->aa = ci->sample_count == SDL_GPU_SAMPLECOUNT_8 ? GX2_AA_MODE8X :
+            ci->sample_count == SDL_GPU_SAMPLECOUNT_4 ? GX2_AA_MODE4X :
+            ci->sample_count == SDL_GPU_SAMPLECOUNT_2 ? GX2_AA_MODE2X : GX2_AA_MODE1X;
     s->use = GX2_SURFACE_USE_TEXTURE;
     if (t->is_color_rt) {
         s->use = (GX2SurfaceUse)(s->use | GX2_SURFACE_USE_COLOR_BUFFER);
@@ -401,6 +414,23 @@ static SDL_GPUTexture *GX2D_CreateTexture(SDL_GPURenderer *driverData, const SDL
         GX2D_Invalidate(GX2_INVALIDATE_MODE_TEXTURE, s->image, s->imageSize);
     }
     InitViews(t, cm);
+    if (t->is_color_rt && s->aa != GX2_AA_MODE1X) {
+        uint32_t alignment = 0;
+        GX2CalcColorBufferAuxInfo(&t->color, &t->aa_size, &alignment);
+        t->aa_buf = GX2D_Alloc(t->aa_size, alignment);
+        if (!t->aa_buf) {
+            if (t->in_mem1) {
+                WIIU_GfxHeap_MEM1Free(s->image);
+            } else {
+                GX2D_Free(s->image);
+            }
+            SDL_free(t);
+            SDL_SetError("SDL_gpu/GX2: out of memory for the multisample buffer");
+            return NULL;
+        }
+        ResetAABuffer(t);
+        InitViews(t, cm);   /* the color buffer registers now include it */
+    }
     if (t->in_mem1) {
         Mem1ListAdd(r, t);
     }
@@ -409,7 +439,7 @@ static SDL_GPUTexture *GX2D_CreateTexture(SDL_GPURenderer *driverData, const SDL
 
 typedef struct FreeTexArgs
 {
-    void *image, *mipmaps;
+    void *image, *mipmaps, *aa_buf;
     Uint32 size;
     bool mem1;
 } FreeTexArgs;
@@ -430,6 +460,7 @@ static void FreeTex(GX2DRenderer *r, void *p)
         GX2D_Free(a->image);
     }
     GX2D_Free(a->mipmaps);
+    GX2D_Free(a->aa_buf);
     SDL_free(a);
 }
 
@@ -448,6 +479,7 @@ static void GX2D_ReleaseTexture(SDL_GPURenderer *driverData, SDL_GPUTexture *tex
         a->image = t->surface.image;
         a->size = t->surface.imageSize;
         a->mipmaps = t->surface.mipmaps;
+        a->aa_buf = t->aa_buf;
         a->mem1 = t->in_mem1 && !t->lost;
         GX2D_Defer(r, FreeTex, a);
     }
@@ -497,6 +529,9 @@ void GX2D_Mem1Lost(GX2DRenderer *r, bool acquired)
                 t->surface.image = img;
                 uint32_t cm = t->tex.compMap;
                 InitViews(t, cm);
+                if (t->aa_buf) {
+                    ResetAABuffer(t);
+                }
                 t->lost = false;
             }
         }
