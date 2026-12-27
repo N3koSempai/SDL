@@ -89,7 +89,7 @@ typedef struct PipeCfg
     bool stencil;
     SDL_GPUStencilOpState sfront;
     Uint8 smask_c, smask_w;
-    SDL_GPUTextureFormat cfmt[2];
+    SDL_GPUTextureFormat cfmt[4];
     int ncolor;
     SDL_GPUTextureFormat dfmt;
     bool has_depth;

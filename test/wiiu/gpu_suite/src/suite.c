@@ -321,7 +321,7 @@ SDL_GPUGraphicsPipeline *mk_pipe(const PipeCfg *c)
     pi.depth_stencil_state.back_stencil_state = c->sfront;
     pi.depth_stencil_state.compare_mask = c->smask_c;
     pi.depth_stencil_state.write_mask = c->smask_w;
-    SDL_GPUColorTargetDescription cd[2];
+    SDL_GPUColorTargetDescription cd[4];
     SDL_zero(cd);
     int n = c->ncolor ? c->ncolor : 1;
     for (int i = 0; i < n; i++) {
