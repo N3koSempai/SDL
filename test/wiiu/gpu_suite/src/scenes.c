@@ -1806,6 +1806,7 @@ void scenes_init(void)
 #include "scenes_compute.c"
 #include "scenes_subres.c"
 #include "scenes_bgra.c"
+#include "scenes_hdr.c"
 
 void scenes_run_all(void)
 {
@@ -1841,4 +1842,5 @@ void scenes_run_all(void)
     sc_compute();
     sc_subres();
     sc_bgra();
+    sc_hdr();
 }
