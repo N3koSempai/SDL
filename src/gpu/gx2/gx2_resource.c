@@ -60,6 +60,7 @@ bool GX2D_FormatInfo(SDL_GPUTextureFormat f, GX2SurfaceFormat *out, bool *is_dep
     case SDL_GPU_TEXTUREFORMAT_R16_FLOAT: g = GX2_SURFACE_FORMAT_FLOAT_R16; b = 2; sw = 2; cm = COMP_R001; break;
     case SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT: g = GX2_SURFACE_FORMAT_FLOAT_R16_G16; b = 4; sw = 2; cm = COMP_RG01; break;
     case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT: g = GX2_SURFACE_FORMAT_FLOAT_R16_G16_B16_A16; b = 8; sw = 2; break;
+    case SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT: g = GX2_SURFACE_FORMAT_FLOAT_R11_G11_B10; b = 4; sw = 4; cm = COMP_RGB1; break;
     case SDL_GPU_TEXTUREFORMAT_R32_FLOAT: g = GX2_SURFACE_FORMAT_FLOAT_R32; b = 4; cm = COMP_R001; sw = 4; break;
     case SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT: g = GX2_SURFACE_FORMAT_FLOAT_R32_G32; b = 8; sw = 4; cm = COMP_RG01; break;
     case SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT: g = GX2_SURFACE_FORMAT_FLOAT_R32_G32_B32_A32; b = 16; sw = 4; break;
@@ -95,7 +96,7 @@ bool GX2D_FormatInfo(SDL_GPUTextureFormat f, GX2SurfaceFormat *out, bool *is_dep
     case SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT: g = GX2_SURFACE_FORMAT_FLOAT_D24_S8; b = 4; d = true; break;
     case SDL_GPU_TEXTUREFORMAT_D32_FLOAT: g = GX2_SURFACE_FORMAT_FLOAT_R32; b = 4; d = true; break;
     default:
-        return false;   /* BC6H/BC7/ASTC, B5G5R5A1, B4G4R4A4, R10G10B10A2, R11G11B10: not available in GX2 or not verified */
+        return false;   /* BC6H/BC7/ASTC, B5G5R5A1, B4G4R4A4, R10G10B10A2: not available in GX2 or not verified */
     }
     *out = g;
     *is_depth = d;

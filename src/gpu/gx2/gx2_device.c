@@ -663,10 +663,12 @@ static bool GX2D_SupportsTextureFormat(SDL_GPURenderer *driverData, SDL_GPUTextu
     if (depth && (usage & ~(SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))) {
         return false;
     }
-    /* color targets: RGBA order, or BGRA, which the color buffer can swap on write (GX2D_InitColorBuffer) */
+    /* color targets: RGBA order, BGRA, which the color buffer can swap on write (GX2D_InitColorBuffer), or R11G11B10, whose
+     * missing alpha only changes how it is sampled */
     if ((usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) && (comp || depth ||
         (cm != GX2_COMP_MAP(GX2_SQ_SEL_R, GX2_SQ_SEL_G, GX2_SQ_SEL_B, GX2_SQ_SEL_A) &&
-         format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM && format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB))) {
+         format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM && format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB &&
+         format != SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT))) {
         return false;
     }
     if ((usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE) ||
