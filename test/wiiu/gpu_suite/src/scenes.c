@@ -8,6 +8,8 @@
 #include "multi_gsh.h"
 #include "mrt4_gsh.h"
 #include "mrt_gsh.h"
+#include "outi_gsh.h"
+#include "outu_gsh.h"
 
 /* On emulators without render target readback (Cemu) the texture cache confuses reused addresses: textures are not released there. */
 static void rel_tex(SDL_GPUDevice *d, SDL_GPUTexture *t)
@@ -1863,6 +1865,7 @@ void scenes_init(void)
 #include "scenes_subres.c"
 #include "scenes_bgra.c"
 #include "scenes_hdr.c"
+#include "scenes_rt.c"
 
 void scenes_run_all(void)
 {
@@ -1900,4 +1903,5 @@ void scenes_run_all(void)
     sc_subres();
     sc_bgra();
     sc_hdr();
+    sc_rt_channels();
 }
