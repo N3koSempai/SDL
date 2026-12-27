@@ -9,7 +9,7 @@
 
 #define RT_W 128
 #define RT_H 128
-#define MAX_RESULTS 160
+#define MAX_RESULTS 256
 
 typedef struct Result
 {

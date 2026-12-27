@@ -7,7 +7,16 @@ bool g_no_readback;   /* calibrated in S01: some emulators (Cemu) do not return 
 Result *begin_test(const char *fmt, ...)
 {
     if (S.nres >= MAX_RESULTS) {
-        return &S.res[MAX_RESULTS - 1];
+        /* never hide results: the extra tests go to a spare slot and the last recorded one reports it as a failure */
+        static Result spare;
+        SDL_zero(spare);
+        spare.pass = true;
+        Result *last = &S.res[MAX_RESULTS - 1];
+        last->pass = false;
+        last->skipped = false;
+        SDL_snprintf(last->msg, sizeof(last->msg), "more tests than MAX_RESULTS: the rest were not recorded");
+        S.cur = &spare;
+        return &spare;
     }
     Result *r = &S.res[S.nres++];
     SDL_zerop(r);
