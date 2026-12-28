@@ -105,10 +105,27 @@ static SDL_INLINE void GX2D_WaitTimeStamp(OSTime ts)
     }
 }
 
+static uint32_t g_gx2d_skipped;   /* modes of the invalidates skipped without the foreground */
+
 static SDL_INLINE void GX2D_Invalidate(GX2InvalidateMode mode, void *ptr, uint32_t size)
 {
     if (GX2D_GpuUsable()) {
         GX2Invalidate(mode, ptr, size);
+    } else {
+        if (mode & GX2_INVALIDATE_MODE_CPU) {
+            DCFlushRange(ptr, size);   /* the CPU half of the call: the data reaches memory now */
+        }
+        g_gx2d_skipped |= mode;
+    }
+}
+
+/* Back in the foreground: the GPU caches that should have been invalidated meanwhile are invalidated entirely. */
+static SDL_INLINE void GX2D_InvalidateSkipped(void)
+{
+    const uint32_t mode = g_gx2d_skipped & ~(uint32_t)GX2_INVALIDATE_MODE_CPU;
+    if (mode && GX2D_GpuUsable()) {
+        GX2Invalidate((GX2InvalidateMode)mode, NULL, 0xFFFFFFFFu);
+        g_gx2d_skipped = 0;
     }
 }
 
@@ -132,6 +149,8 @@ typedef struct GX2DTransferBuffer
     void *data;               /* MEM2 */
     Uint32 size;
     SDL_GPUTransferBufferUsage usage;
+    Uint32 queued;            /* entries of the background queue that write it */
+    bool released;            /* released by the application while queued */
 } GX2DTransferBuffer;
 
 typedef struct GX2DTexture
@@ -148,6 +167,8 @@ typedef struct GX2DTexture
     bool is_swapchain;            /* wraps the color buffer of an output: not freed */
     int bytes_swap;               /* 0, 2 or 4: per-component byteswap on upload/download */
     Uint32 layers;                /* layer_count (array/cube) or depth (3D) */
+    Uint32 queued;                /* entries of the background queue that use it */
+    bool released;                /* released by the application while queued */
     void *aa_buf;                 /* multisample color targets: the auxiliary buffer (MEM2), NULL otherwise */
     uint32_t aa_size;
     struct GX2DTexture *next_rt;  /* list of RTs in MEM1 (for the HOME listener) */
@@ -193,6 +214,7 @@ typedef struct GX2DPipeline
     Uint32 num_color_targets;
     bool has_depth;
     bool flip_winding;
+    bool alpha_to_coverage;
     float point_size;
 } GX2DPipeline;
 
@@ -200,7 +222,34 @@ typedef struct GX2DFence
 {
     OSTime ts;
     int refcount;
+    Uint32 download_seq;   /* last queued download it covers */
 } GX2DFence;
+
+/* ---------- work issued without the foreground ---------- */
+
+/* Texture work cannot be recorded in the background: it is kept here, in order, and recorded when the foreground is back. */
+typedef enum GX2DWorkType
+{
+    GX2D_WORK_UPLOAD,
+    GX2D_WORK_COPY,
+    GX2D_WORK_DOWNLOAD,
+    GX2D_WORK_MIPMAPS
+} GX2DWorkType;
+
+typedef struct GX2DWork
+{
+    GX2DWorkType type;
+    GX2DTexture *tex;          /* upload destination, copy source, download source or mipmapped texture */
+    GX2DTexture *tex2;         /* copy destination */
+    GX2DTransferBuffer *tb;    /* download destination */
+    void *data;                /* upload: the texels, tightly packed, copied when the call was made */
+    union
+    {
+        SDL_GPUTextureRegion upload;
+        struct { SDL_GPUTextureLocation src, dst; Uint32 w, h, d; } copy;
+        struct { SDL_GPUTextureRegion src; SDL_GPUTextureTransferInfo dst; } download;
+    } u;
+} GX2DWork;
 
 /* ---------- command buffer ---------- */
 
@@ -250,6 +299,8 @@ struct GX2DCommandBuffer
     bool crw_discard[GX2D_MAX_STORAGE];                             /* bound with cycle: the old contents are not needed */
     struct { GX2DTexture *tex; Uint32 mip, layer; bool discard; } crwtex[GX2D_MAX_STORAGE];   /* write-only storage textures */
     Uint32 rt_w, rt_h;
+    bool pass_dropped;         /* the render pass began without the foreground: nothing is drawn until it ends */
+    Uint32 download_seq;       /* last download this command buffer put in the background queue */
     float viewport[6];         /* last GX2SetViewport of the pass (x, y, w, h, near, far), already flipped */
     Uint32 scissor[4];         /* last GX2SetScissor of the pass (x, y, w, h) */
     /* targets of the open render pass, to bind them again if the foreground changes inside it */
@@ -310,7 +361,14 @@ struct GX2DRenderer
 
     GX2DDeferred *deferred;
     Uint32 num_deferred, deferred_cap;
+    GX2DWork *work;                /* queued in the background, see GX2DWork */
+    Uint32 num_work, work_cap;
+    GX2DCommandBuffer replay_cb;   /* records the queued work */
+    Uint32 download_seq;           /* downloads queued so far */
+    Uint32 download_done;          /* ... and how many of them have run */
+    Uint32 download_submitted;     /* last one in a submitted command buffer: what a new fence covers */
     GX2DTexture *mem1_list;
+    bool mem1_gone;               /* between the release of the foreground and its return: nothing new goes to MEM1 */
     Uint32 submit_epoch;
     OSTime epoch_ts[256];
     bool listener_added;

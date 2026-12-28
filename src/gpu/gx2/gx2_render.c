@@ -160,6 +160,7 @@ static SDL_GPUGraphicsPipeline *GX2D_CreateGraphicsPipeline(SDL_GPURenderer *dri
     p->rast = ci->rasterizer_state;
     p->ds = ci->depth_stencil_state;
     p->has_depth = ci->target_info.has_depth_stencil_target;
+    p->alpha_to_coverage = ci->multisample_state.enable_alpha_to_coverage;
     p->num_color_targets = ci->target_info.num_color_targets;
     for (Uint32 i = 0; i < p->num_color_targets && i < MAX_COLOR_TARGET_BINDINGS; i++) {
         p->blend[i] = ci->target_info.color_target_descriptions[i].blend_state;
@@ -282,6 +283,7 @@ static void SetDefaultState(GX2DCommandBuffer *cb)
     GX2SetTargetChannelMasks(GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA,
                              GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA, GX2_CHANNEL_MASK_RGBA);
     GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, FALSE, FALSE);
+    GX2SetAlphaToMask(FALSE, GX2_ALPHA_TO_MASK_MODE_NON_DITHERED);
 }
 
 static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUGraphicsPipeline *pipeline);
@@ -328,8 +330,10 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     cb->pipeline = NULL;
     cb->pass_num_colors = 0;
     cb->vb_dirty = true;
-    if (!GX2D_GpuUsable()) {
-        /* HOME released the foreground or is closing the application: recording GPU commands may never return */
+    cb->pass_dropped = !GX2D_GpuUsable();
+    if (cb->pass_dropped) {
+        /* HOME released the foreground or is closing the application: recording GPU commands may never return. The targets are
+         * not set, so nothing of this pass may be drawn even if the foreground comes back before it ends. */
         return;
     }
     cb->vsamp_dirty = cb->fsamp_dirty = true;
@@ -348,6 +352,7 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
         GX2DTexture *t = (GX2DTexture *)colors[i].texture;
         if (!t || !t->surface.image) {
             SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: render target has no memory (MEM1 lost)");
+            cb->pass_dropped = true;
             return;
         }
         cbufs[i] = t->color;
@@ -371,6 +376,11 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     }
     if (ds && ds->texture) {
         GX2DTexture *t = (GX2DTexture *)ds->texture;
+        if (!t->surface.image) {
+            SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: depth target has no memory (MEM1 lost)");
+            cb->pass_dropped = true;
+            return;
+        }
         have_depth = true;
         dbuf = t->depth;
         dbuf.surface = t->surface;
@@ -493,6 +503,7 @@ static void GX2D_EndRenderPass(SDL_GPUCommandBuffer *commandBuffer)
     }
     cb->pass_num_colors = 0;
     cb->pipeline = NULL;
+    cb->pass_dropped = false;
     r->pass_cb = NULL;
 }
 
@@ -505,7 +516,7 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
         cb->pipeline = NULL;
         return;
     }
-    if (!GX2D_GpuUsable()) {
+    if (cb->pass_dropped) {
         cb->pipeline = NULL;
         return;
     }
@@ -517,6 +528,9 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
     }
     cb->vsamp_dirty = cb->fsamp_dirty = true;
     cb->vstorage_dirty = cb->fstorage_dirty = true;
+    if (!GX2D_GpuUsable()) {
+        return;   /* remembered: GX2D_RestorePass() binds it when the foreground is back */
+    }
 
     GX2SetFetchShader(&p->fetch);
     GX2SetVertexShader(p->vs->vs);
@@ -571,6 +585,7 @@ static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_G
         }
     }
     GX2SetColorControl(GX2_LOGIC_OP_COPY, blend_mask, FALSE, TRUE);
+    GX2SetAlphaToMask(p->alpha_to_coverage, GX2_ALPHA_TO_MASK_MODE_NON_DITHERED);
     GX2SetTargetChannelMasks(masks[0], masks[1], masks[2], masks[3], masks[4], masks[5], masks[6], masks[7]);
     GX2SetBlendConstantColor(cb->blend_const[0], cb->blend_const[1], cb->blend_const[2], cb->blend_const[3]);
 }

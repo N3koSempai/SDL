@@ -167,11 +167,20 @@ released and regained from the event pump on that thread.
   driver skips the GX2 calls that flush, wait for the GPU or invalidate
   caches: they never return once the HOME menu is closing the application.
   Resources can still be released and the device destroyed at that point.
+* Draws, blits and dispatches issued in the background are dropped, as in the
+  render driver, and so is a whole render pass that began there. Texture
+  uploads, texture copies, texture downloads and mipmap generation are queued
+  and run when the foreground is back (never, if the application exits). A
+  fence that covers a queued download is not signaled until then: waiting on
+  it in the background returns false, as `SDL_WaitForGPUIdle()` does.
 * HOME is handled by the event pump. It is best to pump events between render
   passes. If the foreground changes inside one, the driver restores the pass
   and the following draws work, but whatever was in MEM1 (see
   `SDL_GPU_GX2_RT_MEMORY`), including the swapchain texture, loses what had
   been drawn before HOME.
+* An application that runs ProcUI itself keeps running without the foreground.
+  The driver is told about HOME from inside `ProcUIProcessMessages()`, so what
+  is said here applies to it too. A GPU device cannot be created meanwhile.
 * Only one GPU device can exist at a time.
 * The SDL_GPU render driver (`SDL_RENDER_GPU`) is off by default on Wii U.
   Configure SDL with `-DSDL_RENDER_GPU=ON` to build it, and select it with

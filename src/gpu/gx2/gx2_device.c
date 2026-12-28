@@ -193,13 +193,97 @@ bool GX2D_EnsureNullResources(GX2DRenderer *r)
     return true;
 }
 
+/* ---------- work queued in the background ---------- */
+
+static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);
+
+/* The entry no longer uses its resources: those the application released meanwhile are released now. */
+static void FinishWork(GX2DRenderer *r, GX2DWork *w)
+{
+    GX2DTexture *tex[2] = {w->tex, w->tex2};
+    for (int i = 0; i < 2; i++) {
+        if (tex[i] && --tex[i]->queued == 0 && tex[i]->released) {
+            GX2D_ReleaseTexture((SDL_GPURenderer *)r, (SDL_GPUTexture *)tex[i]);
+        }
+    }
+    if (w->tb && --w->tb->queued == 0 && w->tb->released) {
+        GX2D_ReleaseTransferBuffer((SDL_GPURenderer *)r, (SDL_GPUTransferBuffer *)w->tb);
+    }
+    GX2D_Free(w->data);
+}
+
+/* Records, in the order it was issued, what was asked for without the foreground. */
+static void ReplayWork(GX2DRenderer *r)
+{
+    if (!r->num_work || !GX2D_GpuUsable()) {
+        return;
+    }
+    GX2DCommandBuffer *cb = &r->replay_cb, *pass_cb = r->pass_cb;
+    SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)cb;
+    GX2SetContextState(r->ctx);   /* the video driver left its own current */
+    for (Uint32 i = 0; i < r->num_work; i++) {
+        GX2DWork *w = &r->work[i];
+        GX2DDownload *dl = cb->downloads;
+        const Uint32 cap = cb->download_cap;
+        SDL_zerop(cb);
+        cb->r = r;
+        cb->downloads = dl;
+        cb->download_cap = cap;
+        switch (w->type) {
+        case GX2D_WORK_UPLOAD: {
+            GX2SurfaceFormat gf;
+            bool depth, comp, srgb;
+            Uint32 bpp;
+            int sw;
+            uint32_t cm;
+            GX2D_FormatInfo(w->tex->common.info.format, &gf, &depth, &bpp, &comp, &sw, &cm, &srgb);
+            const Uint32 bw = BlockCount(w->u.upload.w, comp), bh = BlockCount(w->u.upload.h, comp);
+            UploadTexels(cb, w->tex, (const Uint8 *)w->data, bw * bpp, bh, &w->u.upload);
+            break;
+        }
+        case GX2D_WORK_COPY:
+            GX2D_CopyTextureToTexture(c, &w->u.copy.src, &w->u.copy.dst, w->u.copy.w, w->u.copy.h, w->u.copy.d, false);
+            break;
+        case GX2D_WORK_DOWNLOAD:
+            GX2D_DownloadFromTexture(c, &w->u.download.src, &w->u.download.dst);
+            GX2D_FlushDownloads(cb);
+            break;
+        case GX2D_WORK_MIPMAPS:
+            GX2D_GenerateMipmaps(c, (SDL_GPUTexture *)w->tex);
+            break;
+        }
+        FinishWork(r, w);
+    }
+    r->num_work = 0;
+    r->download_done = r->download_seq;
+    r->pass_cb = pass_cb;   /* the internal passes of the mipmaps cleared it */
+    GX2SetContextState(r->ctx);
+    GX2D_Flush();
+}
+
+/* True while a download it covers has not run. */
+static bool FencePending(const GX2DRenderer *r, const GX2DFence *f)
+{
+    return (Sint32)(f->download_seq - r->download_done) > 0;
+}
+
 /* ---------- device ---------- */
 
 static void GX2D_ForegroundListener(bool acquired, void *userdata)
 {
-    GX2D_Mem1Lost((GX2DRenderer *)userdata, acquired);
+    GX2DRenderer *r = (GX2DRenderer *)userdata;
     if (acquired) {
-        GX2D_RestorePass((GX2DRenderer *)userdata);
+        GX2D_InvalidateSkipped();   /* before anything else runs on the GPU */
+    }
+    if (!acquired) {
+        /* what was released is freed now: freed after HOME, its MEM1 would go to the new heap */
+        GX2D_DrawDone();
+        GX2D_CollectDeferred(r);
+    }
+    GX2D_Mem1Lost(r, acquired);
+    if (acquired) {
+        ReplayWork(r);
+        GX2D_RestorePass(r);
     }
 }
 
@@ -213,6 +297,10 @@ static void GX2D_DestroyDevice(SDL_GPUDevice *device)
 {
     GX2DRenderer *r = (GX2DRenderer *)device->driverData;
     GX2D_DrawDone();
+    for (Uint32 i = 0; i < r->num_work; i++) {
+        FinishWork(r, &r->work[i]);   /* never ran: the foreground did not come back */
+    }
+    r->num_work = 0;
     BlitShutdown(r);
     GX2D_CollectDeferred(r);
     for (Uint32 i = 0; i < r->num_deferred; i++) {
@@ -235,11 +323,14 @@ static void GX2D_DestroyDevice(SDL_GPUDevice *device)
     }
     free(r->ctx);
     SDL_free(r->deferred);
+    SDL_free(r->work);
+    SDL_free(r->replay_cb.downloads);
     for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
         SDL_free(r->cmdbufs[i].downloads);
     }
     SDL_DestroyProperties(r->props);
     g_gx2d_vdata = NULL;
+    g_gx2d_skipped = 0;
     SDL_free(r);
     SDL_free(device);
 }
@@ -512,6 +603,9 @@ static bool GX2D_SubmitInternal(GX2DCommandBuffer *cb, OSTime *out_ts)
     }
     GX2D_Flush();
     r->submit_epoch++;
+    if ((Sint32)(cb->download_seq - r->download_submitted) > 0) {
+        r->download_submitted = cb->download_seq;
+    }
     r->epoch_ts[r->submit_epoch & 255] = GX2GetLastSubmittedTimeStamp();
     if (out_ts) {
         *out_ts = r->epoch_ts[r->submit_epoch & 255];
@@ -535,6 +629,7 @@ static SDL_GPUFence *GX2D_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuf
     }
     f->ts = ts;
     f->refcount = 1;
+    f->download_seq = ((GX2DCommandBuffer *)commandBuffer)->r->download_submitted;
     return (SDL_GPUFence *)f;
 }
 
@@ -547,29 +642,40 @@ static bool GX2D_Cancel(SDL_GPUCommandBuffer *commandBuffer)
 
 static bool GX2D_Wait(SDL_GPURenderer *driverData)
 {
+    GX2DRenderer *r = (GX2DRenderer *)driverData;
     GX2D_DrawDone();
-    GX2D_CollectDeferred((GX2DRenderer *)driverData);
+    GX2D_CollectDeferred(r);
+    if (r->download_done != r->download_seq) {
+        return SDL_SetError("SDL_gpu/GX2: downloads are queued until the foreground is back");
+    }
     return true;
 }
 
 static bool GX2D_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GPUFence *const *fences, Uint32 n)
 {
-    (void)driverData;
+    const GX2DRenderer *r = (const GX2DRenderer *)driverData;
     OSTime best = 0;
     bool any_done = false;
+    Uint32 pending = 0;
     for (Uint32 i = 0; i < n; i++) {
-        OSTime ts = ((GX2DFence *)fences[i])->ts;
-        if (waitAll) {
-            if (ts > best) {
-                best = ts;
+        const GX2DFence *f = (const GX2DFence *)fences[i];
+        if (FencePending(r, f)) {
+            pending++;
+        } else if (waitAll) {
+            if (f->ts > best) {
+                best = f->ts;
             }
         } else {
-            if (ts <= GX2GetRetiredTimeStamp()) {
+            if (f->ts <= GX2GetRetiredTimeStamp()) {
                 any_done = true;
-            } else if (best == 0 || ts < best) {
-                best = ts;
+            } else if (best == 0 || f->ts < best) {
+                best = f->ts;
             }
         }
+    }
+    /* a queued download runs when the foreground is back, which cannot be waited for here */
+    if (pending && (waitAll || pending == n)) {
+        return SDL_SetError("SDL_gpu/GX2: the fence covers a download queued until the foreground is back");
     }
     if (!any_done && best) {
         GX2D_WaitTimeStamp(best);
@@ -579,8 +685,8 @@ static bool GX2D_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GP
 
 static bool GX2D_QueryFence(SDL_GPURenderer *driverData, SDL_GPUFence *fence)
 {
-    (void)driverData;
-    return ((GX2DFence *)fence)->ts <= GX2GetRetiredTimeStamp();
+    const GX2DFence *f = (const GX2DFence *)fence;
+    return !FencePending((const GX2DRenderer *)driverData, f) && f->ts <= GX2GetRetiredTimeStamp();
 }
 
 static void GX2D_ReleaseFence(SDL_GPURenderer *driverData, SDL_GPUFence *fence)
@@ -784,6 +890,10 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     SDL_VideoDevice *vdev = SDL_GetVideoDevice();
     if (!vdev || !vdev->internal) {
         SDL_SetError("SDL_gpu/GX2: the Wii U video is not initialized (call SDL_Init(SDL_INIT_VIDEO) first)");
+        return NULL;
+    }
+    if (!((SDL_VideoData *)vdev->internal)->has_foreground) {
+        SDL_SetError("SDL_gpu/GX2: the device cannot be created without the foreground (HOME menu)");
         return NULL;
     }
     if (g_gx2d_vdata) {

@@ -202,6 +202,11 @@ static void FreeTransfer(GX2DRenderer *r, void *p)
 
 static void GX2D_ReleaseTransferBuffer(SDL_GPURenderer *driverData, SDL_GPUTransferBuffer *tb)
 {
+    GX2DTransferBuffer *t = (GX2DTransferBuffer *)tb;
+    if (t->queued) {
+        t->released = true;   /* released when the queued work has run */
+        return;
+    }
     /* a pending download may read/write it until the submit retires */
     GX2D_Defer((GX2DRenderer *)driverData, FreeTransfer, tb);
 }
@@ -372,7 +377,11 @@ static SDL_GPUTexture *GX2D_CreateTexture(SDL_GPURenderer *driverData, const SDL
     int policy = mh ? ((SDL_strcasecmp(mh, "mem1") == 0) ? 1 : (SDL_strcasecmp(mh, "mem2") == 0) ? 2 : 0) : r->mem1_policy;
     r->mem1_policy = policy;
     bool want_mem1 = rt && s->mipLevels == 1 && s->depth == 1 && policy != 2;
-    if (want_mem1) {
+    if (want_mem1 && (r->mem1_gone || !GX2D_GpuUsable())) {
+        /* MEM1 is not ours now: GX2D_Mem1Lost() gives the texture its memory when the foreground is back */
+        t->in_mem1 = true;
+        t->lost = true;
+    } else if (want_mem1) {
         t->in_mem1 = true;
         s->image = WIIU_GfxHeap_MEM1Alloc(s->imageSize, s->alignment);
         if (!s->image) {
@@ -384,10 +393,10 @@ static SDL_GPUTexture *GX2D_CreateTexture(SDL_GPURenderer *driverData, const SDL
             }
         }
     }
-    if (!s->image) {
+    if (!s->image && !t->lost) {
         s->image = GX2D_Alloc(s->imageSize, s->alignment);
     }
-    if (!s->image) {
+    if (!s->image && !t->lost) {
         SDL_SetError("SDL_gpu/GX2: out of memory for the texture (%u bytes)", (unsigned)s->imageSize);
         SDL_free(t);
         return NULL;
@@ -409,9 +418,11 @@ static SDL_GPUTexture *GX2D_CreateTexture(SDL_GPURenderer *driverData, const SDL
         SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "GX2 RT %s %ux%u fmt=0x%x addr=%p size=%u align=%u %s", t->is_depth_rt ? "DEPTH" : "COLOR",
                     (unsigned)s->width, (unsigned)s->height, (unsigned)s->format, s->image, (unsigned)s->imageSize, (unsigned)s->alignment, t->in_mem1 ? "MEM1" : "MEM2");
         /* reused memory: make GX2 (and Cemu) forget old views of that address */
-        DCFlushRange(s->image, s->imageSize);
-        GX2D_Invalidate(t->is_depth_rt ? GX2_INVALIDATE_MODE_DEPTH_BUFFER : GX2_INVALIDATE_MODE_COLOR_BUFFER, s->image, s->imageSize);
-        GX2D_Invalidate(GX2_INVALIDATE_MODE_TEXTURE, s->image, s->imageSize);
+        if (s->image) {
+            DCFlushRange(s->image, s->imageSize);
+            GX2D_Invalidate(t->is_depth_rt ? GX2_INVALIDATE_MODE_DEPTH_BUFFER : GX2_INVALIDATE_MODE_COLOR_BUFFER, s->image, s->imageSize);
+            GX2D_Invalidate(GX2_INVALIDATE_MODE_TEXTURE, s->image, s->imageSize);
+        }
     }
     InitViews(t, cm);
     if (t->is_color_rt && s->aa != GX2_AA_MODE1X) {
@@ -471,13 +482,15 @@ static void GX2D_ReleaseTexture(SDL_GPURenderer *driverData, SDL_GPUTexture *tex
     if (t->is_swapchain) {
         return;
     }
-    if (t->in_mem1) {
-        Mem1ListRemove(r, t);
+    if (t->queued) {
+        t->released = true;   /* released when the queued work has run; until then MEM1 targets are still recreated */
+        return;
     }
+    Mem1ListRemove(r, t);   /* one that had to move to MEM2 after HOME is still listed */
     FreeTexArgs *a = (FreeTexArgs *)SDL_calloc(1, sizeof(*a));
     if (a) {
         a->image = t->surface.image;
-        a->size = t->surface.imageSize;
+        a->size = t->surface.image ? t->surface.imageSize : 0;
         a->mipmaps = t->surface.mipmaps;
         a->aa_buf = t->aa_buf;
         a->mem1 = t->in_mem1 && !t->lost;
@@ -512,9 +525,13 @@ GX2DTexture *GX2D_WrapSwapchain(GX2DRenderer *r, WIIU_Output *out)
 /* HOME: MEM1 goes away. Render targets that lived there lose their contents and are recreated on return. */
 void GX2D_Mem1Lost(GX2DRenderer *r, bool acquired)
 {
+    r->mem1_gone = !acquired;
     if (!acquired) {
         GX2D_DrawDone();
         for (GX2DTexture *t = r->mem1_list; t; t = t->next_rt) {
+            if (!t->in_mem1) {
+                continue;   /* moved to MEM2 after an earlier HOME: it keeps its memory */
+            }
             t->lost = true;
             t->surface.image = NULL;
         }
@@ -840,6 +857,38 @@ static void FreeStagingFn(GX2DRenderer *r, void *p)
     SDL_free(f);
 }
 
+/* Appends work issued without the foreground. The textures and the transfer buffer stay alive until it has run.
+ * The contents of a swapchain texture do not survive HOME, so work on one is dropped, as the draws are. */
+static void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
+{
+    GX2DRenderer *r = cb->r;
+    if ((w->tex && w->tex->is_swapchain) || (w->tex2 && w->tex2->is_swapchain)) {
+        GX2D_Free(w->data);
+        return;
+    }
+    if (r->num_work == r->work_cap) {
+        Uint32 cap = r->work_cap ? r->work_cap * 2 : 16;
+        GX2DWork *n = (GX2DWork *)SDL_realloc(r->work, cap * sizeof(*n));
+        if (!n) {
+            GX2D_Free(w->data);
+            return;
+        }
+        r->work = n;
+        r->work_cap = cap;
+    }
+    r->work[r->num_work++] = *w;
+    if (w->tex) {
+        w->tex->queued++;
+    }
+    if (w->tex2) {
+        w->tex2->queued++;
+    }
+    if (w->tb) {
+        w->tb->queued++;
+        cb->download_seq = ++r->download_seq;
+    }
+}
+
 static Uint32 MipDim(Uint32 v, Uint32 level)
 {
     v >>= level;
@@ -926,13 +975,11 @@ static void CopyRegionRows(Uint8 *dbase, Uint32 dpitch, Uint32 dox, Uint32 doy, 
     }
 }
 
-static void PartialUpload(GX2DCommandBuffer *cb, GX2DTexture *t, const SDL_GPUTextureTransferInfo *src,
-                          const SDL_GPUTextureRegion *dst, GX2DTransferBuffer *tb, bool comp, Uint32 bpp, int sw)
+static void PartialUpload(GX2DCommandBuffer *cb, GX2DTexture *t, const Uint8 *src, Uint32 srow, Uint32 srows,
+                          const SDL_GPUTextureRegion *dst, bool comp, Uint32 bpp, int sw)
 {
     GX2DRenderer *r = cb->r;
     Uint32 bw = BlockCount(dst->w, comp), bh = BlockCount(dst->h, comp);
-    Uint32 srow = (src->pixels_per_row ? BlockCount(src->pixels_per_row, comp) : bw) * bpp;
-    Uint32 srows = src->rows_per_layer ? BlockCount(src->rows_per_layer, comp) : bh;
     Uint32 nslices = dst->d ? dst->d : 1;
     for (Uint32 z = 0; z < nslices; z++) {
         Uint32 slice = dst->layer + dst->z + z;
@@ -942,7 +989,7 @@ static void PartialUpload(GX2DCommandBuffer *cb, GX2DTexture *t, const SDL_GPUTe
         }
         GX2D_DrawDone();
         DCInvalidateRange(st->image, st->imageSize);
-        const Uint8 *sp = (const Uint8 *)tb->data + src->offset + (size_t)z * srows * srow;
+        const Uint8 *sp = src + (size_t)z * srows * srow;
         /* the source (transfer buffer) is already in SDL byte order: the byte swap is applied when writing */
         CopyRegionRows((Uint8 *)st->image, st->pitch * bpp, comp ? dst->x / 4 : dst->x, comp ? dst->y / 4 : dst->y, sp, srow, 0, 0, bw,
                        bh, bpp, sw);
@@ -958,21 +1005,11 @@ static void PartialUpload(GX2DCommandBuffer *cb, GX2DTexture *t, const SDL_GPUTe
     MarkTexDirty(cb, t);
 }
 
-static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUTextureTransferInfo *src,
-                                 const SDL_GPUTextureRegion *dst, bool cycle)
+/* `src` is in SDL byte order, with `srow` bytes between rows and `srows` rows between slices. */
+static void UploadTexels(GX2DCommandBuffer *cb, GX2DTexture *t, const Uint8 *src, Uint32 srow, Uint32 srows,
+                         const SDL_GPUTextureRegion *dst)
 {
-    (void)cycle;
-    if (!GX2D_GpuUsable()) {
-        return;
-    }
-    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     GX2DRenderer *r = cb->r;
-    GX2DTexture *t = (GX2DTexture *)dst->texture;
-    GX2DTransferBuffer *tb = (GX2DTransferBuffer *)src->transfer_buffer;
-    if (!t || !tb) {
-        SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: upload to texture with a NULL texture or transfer buffer (did its creation fail?)");
-        return;
-    }
     GX2SurfaceFormat gf;
     bool depth, comp, srgb;
     Uint32 bpp;
@@ -984,13 +1021,11 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
         return;
     }
     if (!FullLevel(t, dst->mip_level, dst->x, dst->y, dst->w, dst->h)) {
-        PartialUpload(cb, t, src, dst, tb, comp, bpp, sw);
+        PartialUpload(cb, t, src, srow, srows, dst, comp, bpp, sw);
         return;
     }
     Uint32 w = dst->w, h = dst->h;
     Uint32 bw = BlockCount(w, comp), bh = BlockCount(h, comp);
-    Uint32 srow = (src->pixels_per_row ? BlockCount(src->pixels_per_row, comp) : bw) * bpp;
-    Uint32 srows = src->rows_per_layer ? BlockCount(src->rows_per_layer, comp) : bh;
     Uint32 nslices = dst->d ? dst->d : 1;
     for (Uint32 z = 0; z < nslices; z++) {
         GX2Surface *st = MakeStaging(t, w, h, comp);
@@ -999,7 +1034,7 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
             return;
         }
         Uint32 dpitch = st->pitch * bpp;   /* GX2 pitch counts pixels (or blocks if compressed) */
-        const Uint8 *sp = (const Uint8 *)tb->data + src->offset + (size_t)z * srows * srow;
+        const Uint8 *sp = src + (size_t)z * srows * srow;
         for (Uint32 y = 0; y < bh; y++) {
             Uint8 *drow = (Uint8 *)st->image + (size_t)y * dpitch;
             const Uint8 *srow_p = sp + (size_t)y * srow;
@@ -1030,6 +1065,51 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
         }
     }
     MarkTexDirty(cb, t);
+}
+
+static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_GPUTextureTransferInfo *src,
+                                 const SDL_GPUTextureRegion *dst, bool cycle)
+{
+    (void)cycle;
+    GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
+    GX2DTexture *t = (GX2DTexture *)dst->texture;
+    GX2DTransferBuffer *tb = (GX2DTransferBuffer *)src->transfer_buffer;
+    if (!t || !tb) {
+        SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: upload to texture with a NULL texture or transfer buffer (did its creation fail?)");
+        return;
+    }
+    GX2SurfaceFormat gf;
+    bool depth, comp, srgb;
+    Uint32 bpp;
+    int sw;
+    uint32_t cm;
+    GX2D_FormatInfo(t->common.info.format, &gf, &depth, &bpp, &comp, &sw, &cm, &srgb);
+    const Uint32 bw = BlockCount(dst->w, comp), bh = BlockCount(dst->h, comp);
+    const Uint32 srow = (src->pixels_per_row ? BlockCount(src->pixels_per_row, comp) : bw) * bpp;
+    const Uint32 srows = src->rows_per_layer ? BlockCount(src->rows_per_layer, comp) : bh;
+    const Uint8 *texels = (const Uint8 *)tb->data + src->offset;
+    if (GX2D_GpuUsable()) {
+        UploadTexels(cb, t, texels, srow, srows, dst);
+        return;
+    }
+    /* the application may reuse the transfer buffer: the region is copied now */
+    const Uint32 nslices = dst->d ? dst->d : 1, row = bw * bpp;
+    GX2DWork w;
+    SDL_zero(w);
+    w.type = GX2D_WORK_UPLOAD;
+    w.tex = t;
+    w.u.upload = *dst;
+    w.data = GX2D_Alloc(row * bh * nslices, 0x40);
+    if (!w.data) {
+        SDL_SetError("SDL_gpu/GX2: out of memory to keep an upload until the foreground is back");
+        return;
+    }
+    for (Uint32 z = 0; z < nslices; z++) {
+        for (Uint32 y = 0; y < bh; y++) {
+            SDL_memcpy((Uint8 *)w.data + ((size_t)z * bh + y) * row, texels + ((size_t)z * srows + y) * srow, row);
+        }
+    }
+    GX2D_QueueWork(cb, &w);
 }
 
 /* A storage buffer is fetched through the GPU's texture cache, an attribute or uniform buffer through its own caches. */
@@ -1115,9 +1195,6 @@ static void GX2D_CopyTextureToTexture(SDL_GPUCommandBuffer *commandBuffer, const
                                       const SDL_GPUTextureLocation *dst, Uint32 w, Uint32 h, Uint32 d, bool cycle)
 {
     (void)cycle;
-    if (!GX2D_GpuUsable()) {
-        return;
-    }
     GX2DCommandBuffer *cb = (GX2DCommandBuffer *)commandBuffer;
     GX2DTexture *s = (GX2DTexture *)src->texture, *t = (GX2DTexture *)dst->texture;
     if (!s || !t) {
@@ -1126,6 +1203,20 @@ static void GX2D_CopyTextureToTexture(SDL_GPUCommandBuffer *commandBuffer, const
     }
     if (s->surface.format != t->surface.format) {
         GX2D_UNSUPPORTED_LOG("copy between textures of different formats");
+        return;
+    }
+    if (!GX2D_GpuUsable()) {
+        GX2DWork work;
+        SDL_zero(work);
+        work.type = GX2D_WORK_COPY;
+        work.tex = s;
+        work.tex2 = t;
+        work.u.copy.src = *src;
+        work.u.copy.dst = *dst;
+        work.u.copy.w = w;
+        work.u.copy.h = h;
+        work.u.copy.d = d;
+        GX2D_QueueWork(cb, &work);
         return;
     }
     if (!FullLevel(s, src->mip_level, src->x, src->y, w, h) || !FullLevel(t, dst->mip_level, dst->x, dst->y, w, h)) {
@@ -1256,11 +1347,19 @@ static void GX2D_DownloadFromTexture(SDL_GPUCommandBuffer *commandBuffer, const 
         GX2D_UNSUPPORTED_LOG("download of depth textures");
         return;
     }
-    if (t->lost || !t->surface.image) {
-        SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: download of a texture that has no memory (MEM1 lost)");
+    if (!GX2D_GpuUsable()) {
+        GX2DWork work;
+        SDL_zero(work);
+        work.type = GX2D_WORK_DOWNLOAD;
+        work.tex = t;
+        work.tb = (GX2DTransferBuffer *)dst->transfer_buffer;
+        work.u.download.src = *src;
+        work.u.download.dst = *dst;
+        GX2D_QueueWork(cb, &work);
         return;
     }
-    if (!GX2D_GpuUsable()) {
+    if (t->lost || !t->surface.image) {
+        SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: download of a texture that has no memory (MEM1 lost)");
         return;
     }
     /* the whole level is copied to a linear surface and the rectangle is cropped when the submit completes */
