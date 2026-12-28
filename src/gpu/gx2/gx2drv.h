@@ -222,7 +222,7 @@ typedef struct GX2DFence
 {
     OSTime ts;
     int refcount;
-    Uint32 download_seq;   /* last queued download it covers */
+    Uint32 download_from, download_seq;   /* the queued downloads it covers: (from, seq] */
 } GX2DFence;
 
 /* ---------- work issued without the foreground ---------- */
@@ -300,7 +300,7 @@ struct GX2DCommandBuffer
     struct { GX2DTexture *tex; Uint32 mip, layer; bool discard; } crwtex[GX2D_MAX_STORAGE];   /* write-only storage textures */
     Uint32 rt_w, rt_h;
     bool pass_dropped;         /* the render pass began without the foreground: nothing is drawn until it ends */
-    Uint32 download_seq;       /* last download this command buffer put in the background queue */
+    Uint32 download_from, download_seq;   /* downloads this command buffer put in the background queue: (from, seq] */
     float viewport[6];         /* last GX2SetViewport of the pass (x, y, w, h, near, far), already flipped */
     Uint32 scissor[4];         /* last GX2SetScissor of the pass (x, y, w, h) */
     /* targets of the open render pass, to bind them again if the foreground changes inside it */
@@ -367,6 +367,8 @@ struct GX2DRenderer
     Uint32 download_seq;           /* downloads queued so far */
     Uint32 download_done;          /* ... and how many of them have run */
     Uint32 download_submitted;     /* last one in a submitted command buffer: what a new fence covers */
+    Uint32 download_failed;        /* first one that failed the last time any did */
+    bool download_unreported;      /* a failure SDL_WaitForGPUIdle has not returned yet */
     GX2DTexture *mem1_list;
     bool mem1_gone;               /* between the release of the foreground and its return: nothing new goes to MEM1 */
     Uint32 submit_epoch;

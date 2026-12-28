@@ -24,6 +24,24 @@
 
 static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);   /* gx2_device.c */
 
+static void DownloadFailed(GX2DRenderer *r, Uint32 seq)
+{
+    if ((Sint32)(r->download_failed - r->download_done) <= 0) {
+        r->download_failed = seq;
+    }
+    r->download_unreported = true;
+}
+
+/* A queued download takes its place in the sequence even if it cannot be kept: its fence has to know it failed. */
+static void CountDownload(GX2DCommandBuffer *cb)
+{
+    const Uint32 seq = ++cb->r->download_seq;
+    if (!cb->download_seq) {
+        cb->download_from = seq - 1;
+    }
+    cb->download_seq = seq;
+}
+
 /* Appends work issued without the foreground. The textures and the transfer buffer stay alive until it has run.
  * The contents of a swapchain texture do not survive HOME, so work on one is dropped, as the draws are. */
 void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
@@ -38,6 +56,11 @@ void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
         GX2DWork *n = (GX2DWork *)SDL_realloc(r->work, cap * sizeof(*n));
         if (!n) {
             GX2D_Free(w->data);
+            if (w->tb) {
+                CountDownload(cb);
+                DownloadFailed(r, r->download_seq);
+                SDL_SetError("SDL_gpu/GX2: out of memory to keep a download until the foreground is back");
+            }
             return;
         }
         r->work = n;
@@ -52,7 +75,7 @@ void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
     }
     if (w->tb) {
         w->tb->queued++;
-        cb->download_seq = ++r->download_seq;
+        CountDownload(cb);
     }
 }
 
@@ -74,12 +97,13 @@ static void FinishWork(GX2DRenderer *r, GX2DWork *w)
 /* Records, in the order it was issued, what was asked for without the foreground. */
 static void ReplayWork(GX2DRenderer *r)
 {
-    if (!r->num_work || !GX2D_GpuUsable()) {
+    if ((!r->num_work && r->download_done == r->download_seq) || !GX2D_GpuUsable()) {
         return;
     }
     GX2DCommandBuffer *cb = &r->replay_cb, *pass_cb = r->pass_cb;
     SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)cb;
     GX2SetContextState(r->ctx);   /* the video driver left its own current */
+    Uint32 download = r->download_done;
     for (Uint32 i = 0; i < r->num_work; i++) {
         GX2DWork *w = &r->work[i];
         GX2DDownload *dl = cb->downloads;
@@ -97,6 +121,10 @@ static void ReplayWork(GX2DRenderer *r)
             break;
         case GX2D_WORK_DOWNLOAD:
             GX2D_DownloadFromTexture(c, &w->u.download.src, &w->u.download.dst);
+            download++;
+            if (!cb->num_downloads) {
+                DownloadFailed(r, download);   /* no memory for it, or the texture lost its own */
+            }
             GX2D_FlushDownloads(cb);
             break;
         case GX2D_WORK_MIPMAPS:

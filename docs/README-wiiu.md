@@ -172,7 +172,9 @@ released and regained from the event pump on that thread.
   uploads, texture copies, texture downloads and mipmap generation are queued
   and run when the foreground is back (never, if the application exits). A
   fence that covers a queued download is not signaled until then: waiting on
-  it in the background returns false, as `SDL_WaitForGPUIdle()` does.
+  it in the background returns false, as `SDL_WaitForGPUIdle()` does. If a
+  queued download cannot be run (out of memory), waiting on its fence returns
+  false after returning too.
 * HOME is handled by the event pump. It is best to pump events between render
   passes. If the foreground changes inside one, the driver restores the pass
   and the following draws work, but whatever was in MEM1 (see

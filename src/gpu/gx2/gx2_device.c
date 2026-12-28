@@ -199,6 +199,12 @@ static bool FencePending(const GX2DRenderer *r, const GX2DFence *f)
     return (Sint32)(f->download_seq - r->download_done) > 0;
 }
 
+/* True if a download it covers could not be run: the transfer buffer does not hold its data. */
+static bool FenceFailed(const GX2DRenderer *r, const GX2DFence *f)
+{
+    return (Sint32)(r->download_failed - f->download_from) > 0 && (Sint32)(f->download_seq - r->download_failed) >= 0;
+}
+
 /* ---------- device ---------- */
 
 static void GX2D_ForegroundListener(bool acquired, void *userdata)
@@ -559,7 +565,12 @@ static SDL_GPUFence *GX2D_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuf
     }
     f->ts = ts;
     f->refcount = 1;
-    f->download_seq = ((GX2DCommandBuffer *)commandBuffer)->r->download_submitted;
+    const GX2DCommandBuffer *cb = (const GX2DCommandBuffer *)commandBuffer;
+    f->download_seq = cb->r->download_submitted;
+    f->download_from = cb->r->download_done;
+    if (cb->download_seq && (Sint32)(cb->download_from - f->download_from) < 0) {
+        f->download_from = cb->download_from;   /* recorded in the background, submitted after it */
+    }
     return (SDL_GPUFence *)f;
 }
 
@@ -578,6 +589,10 @@ static bool GX2D_Wait(SDL_GPURenderer *driverData)
     if (r->download_done != r->download_seq) {
         return SDL_SetError("SDL_gpu/GX2: downloads are queued until the foreground is back");
     }
+    if (r->download_unreported) {
+        r->download_unreported = false;
+        return SDL_SetError("SDL_gpu/GX2: a queued download failed");
+    }
     return true;
 }
 
@@ -586,11 +601,13 @@ static bool GX2D_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GP
     const GX2DRenderer *r = (const GX2DRenderer *)driverData;
     OSTime best = 0;
     bool any_done = false;
-    Uint32 pending = 0;
+    Uint32 pending = 0, failed = 0;
     for (Uint32 i = 0; i < n; i++) {
         const GX2DFence *f = (const GX2DFence *)fences[i];
         if (FencePending(r, f)) {
             pending++;
+        } else if (FenceFailed(r, f)) {
+            failed++;
         } else if (waitAll) {
             if (f->ts > best) {
                 best = f->ts;
@@ -606,6 +623,9 @@ static bool GX2D_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GP
     /* a queued download runs when the foreground is back, which cannot be waited for here */
     if (pending && (waitAll || pending == n)) {
         return SDL_SetError("SDL_gpu/GX2: the fence covers a download queued until the foreground is back");
+    }
+    if (failed && (waitAll || pending + failed == n)) {
+        return SDL_SetError("SDL_gpu/GX2: the fence covers a queued download that failed");
     }
     if (!any_done && best) {
         GX2D_WaitTimeStamp(best);
