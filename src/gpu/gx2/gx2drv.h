@@ -32,6 +32,7 @@
 
 #include <coreinit/memdefaultheap.h>
 #include <coreinit/cache.h>
+#include <coreinit/core.h>
 #include <coreinit/memorymap.h>
 #include <coreinit/time.h>
 #include <gx2/displaylist.h>
@@ -76,13 +77,21 @@
 /* Once the foreground is released (HOME menu) or ProcUI is shut down (the HOME menu is closing the app), the GPU is no longer ours:
  * GX2 calls that flush, wait for the GPU or invalidate caches may never return, and the application would not be able to leave.
  * The app can still reach the driver at that point (the last frame after SDL_EVENT_QUIT, SDL_WaitForGPUIdle, SDL_DestroyGPUDevice),
- * so the driver turns these calls into no-ops while the foreground is not held. */
+ * so the driver turns these calls into no-ops while the foreground is not held.
+ * GX2 only takes commands from the core it was initialized on, so a call from another core is treated as one made without the
+ * foreground: a core 2 thread, the only ones that run while the HOME menu is open, cannot know when the foreground is back. */
 static SDL_VideoData *g_gx2d_vdata;
+static bool g_gx2d_foreground;     /* set by the foreground listener, with the lock held */
+static Uint32 g_gx2d_core;         /* the one that created the device */
 
 static SDL_INLINE bool GX2D_GpuUsable(void)
 {
-    return g_gx2d_vdata && g_gx2d_vdata->has_foreground;
+    return g_gx2d_vdata && g_gx2d_foreground && g_gx2d_vdata->has_foreground && OSGetCoreId() == g_gx2d_core;
 }
+
+/* Held by every entry point that uses the GPU or the state of the renderer (gx2_lock.c), and by the foreground listener: the
+ * foreground does not change between the check of GX2D_GpuUsable() and what is done because of it. Recursive. */
+static SDL_Mutex *g_gx2d_lock;
 
 static SDL_INLINE void GX2D_DrawDone(void)
 {
@@ -229,14 +238,15 @@ typedef struct GX2DFence
 
 /* ---------- work issued without the foreground ---------- */
 
-/* Texture work cannot be recorded in the background: it is kept here, in order, and recorded when the foreground is back. */
+/* Texture work cannot be recorded in the background, or from another core: it is kept here, in order, and recorded when the
+ * foreground is back, or by the next call from GX2's core. */
 typedef enum GX2DWorkType
 {
     GX2D_WORK_UPLOAD,
     GX2D_WORK_COPY,
     GX2D_WORK_DOWNLOAD,
     GX2D_WORK_MIPMAPS,
-    GX2D_WORK_UPLOAD_BUFFER,     /* the buffer work is only queued behind a queued download */
+    GX2D_WORK_UPLOAD_BUFFER,     /* the buffer work is only queued when GX2D_QueueBuffers() says so */
     GX2D_WORK_COPY_BUFFER,
     GX2D_WORK_DOWNLOAD_BUFFER
 } GX2DWorkType;
@@ -414,9 +424,10 @@ void *GX2D_RingAlloc(GX2DRenderer *r, Uint32 size);
 void GX2D_QueueDownload(GX2DCommandBuffer *cb, const GX2DDownload *d);
 void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w);   /* gx2_queue.c */
 
-/* Without the foreground and with a download still to run: work that may read what it brings, or be overwritten by it,
- * has to run after it. */
-bool GX2D_BehindDownload(const GX2DRenderer *r);   /* gx2_queue.c */
+/* The CPU does the buffer work, so without the foreground it can be done at once, unless a download is still to run: work that
+ * may read what it brings, or be overwritten by it, has to run after it. From another core it is always queued: the GPU may be
+ * using the buffer, and only GX2's core can wait for it. */
+bool GX2D_QueueBuffers(const GX2DRenderer *r);   /* gx2_queue.c */
 void GX2D_TextureTouched(GX2DCommandBuffer *cb, GX2DTexture *t);
 bool GX2D_IsBGRA(SDL_GPUTextureFormat format);
 void GX2D_InitColorBuffer(GX2ColorBuffer *cbuf, SDL_GPUTextureFormat format);

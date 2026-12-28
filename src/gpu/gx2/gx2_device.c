@@ -127,6 +127,10 @@ void *GX2D_RingAlloc(GX2DRenderer *r, Uint32 size)
         return NULL;
     }
     if (r->ubo_off + size > r->ubo_region_size) {
+        if (g_gx2d_foreground && !GX2D_GpuUsable()) {
+            SDL_SetError("SDL_gpu/GX2: the uniform ring buffer is full, and only GX2's core can wait for the GPU");
+            return NULL;
+        }
         /* region exhausted within a frame: wait for the GPU and reuse it (correct, though it stalls) */
         GX2D_DrawDone();
         r->ubo_off = 0;
@@ -210,10 +214,15 @@ static bool FenceFailed(const GX2DRenderer *r, const GX2DFence *f)
 static void GX2D_ForegroundListener(bool acquired, void *userdata)
 {
     GX2DRenderer *r = (GX2DRenderer *)userdata;
+    SDL_LockMutex(g_gx2d_lock);   /* until the state is consistent again: no other thread sees it halfway */
     if (acquired) {
+        g_gx2d_foreground = true;
         GX2D_InvalidateSkipped();   /* before anything else runs on the GPU */
     }
     if (!acquired) {
+        /* what other cores queued runs before the buffer work of the background, which is not always queued */
+        GX2D_InvalidateSkipped();
+        ReplayWork(r);
         /* what was released is freed now: freed after HOME, its MEM1 would go to the new heap */
         GX2D_DrawDone();
         GX2D_CollectDeferred(r);
@@ -222,7 +231,10 @@ static void GX2D_ForegroundListener(bool acquired, void *userdata)
     if (acquired) {
         ReplayWork(r);
         GX2D_RestorePass(r);
+    } else {
+        g_gx2d_foreground = false;   /* from here on nothing reaches the GPU: the video driver is about to give it up */
     }
+    SDL_UnlockMutex(g_gx2d_lock);
 }
 
 static bool GX2D_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
@@ -267,6 +279,9 @@ static void GX2D_DestroyDevice(SDL_GPUDevice *device)
         SDL_free(r->cmdbufs[i].downloads);
     }
     SDL_DestroyProperties(r->props);
+    SDL_DestroyMutex(g_gx2d_lock);
+    g_gx2d_lock = NULL;
+    g_gx2d_foreground = false;
     g_gx2d_vdata = NULL;
     g_gx2d_skipped = 0;
     SDL_free(r);
@@ -462,8 +477,8 @@ static bool GX2D_AcquireSwapchainTexture(SDL_GPUCommandBuffer *commandBuffer, SD
     if (h) {
         *h = 0;
     }
-    if (!r->vdata->has_foreground || !out->color_buffer.surface.image) {
-        return true;   /* in the background (HOME): no texture this frame, as SDL_gpu allows */
+    if (!GX2D_GpuUsable() || !out->color_buffer.surface.image) {
+        return true;   /* in the background (HOME) or on another core: no texture this frame, as SDL_gpu allows */
     }
     GX2DTexture *t = win->swap;
     t->color = out->color_buffer;
@@ -523,7 +538,9 @@ static void GX2D_PresentIfReady(GX2DCommandBuffer *cb)
         }
         w->presented = false;
     }
-    WIIU_PresentOutputs(r->vdata);
+    if (GX2D_GpuUsable()) {
+        WIIU_PresentOutputs(r->vdata);
+    }
     GX2D_RingReset(r);
 }
 
@@ -587,7 +604,7 @@ static bool GX2D_Wait(SDL_GPURenderer *driverData)
     GX2D_DrawDone();
     GX2D_CollectDeferred(r);
     if (r->download_done != r->download_seq) {
-        return SDL_SetError("SDL_gpu/GX2: downloads are queued until the foreground is back");
+        return SDL_SetError("SDL_gpu/GX2: downloads are queued until the foreground is back or GX2's core makes a call");
     }
     if (r->download_unreported) {
         r->download_unreported = false;
@@ -620,9 +637,9 @@ static bool GX2D_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GP
             }
         }
     }
-    /* a queued download runs when the foreground is back, which cannot be waited for here */
+    /* a queued download runs when the foreground is back or from GX2's core, neither of which can be waited for here */
     if (pending && (waitAll || pending == n)) {
-        return SDL_SetError("SDL_gpu/GX2: the fence covers a download queued until the foreground is back");
+        return SDL_SetError("SDL_gpu/GX2: the fence covers a download queued until the foreground is back or GX2's core makes a call");
     }
     if (failed && (waitAll || pending + failed == n)) {
         return SDL_SetError("SDL_gpu/GX2: the fence covers a queued download that failed");
@@ -832,6 +849,8 @@ static void GX2D_SetTextureName(SDL_GPURenderer *d, SDL_GPUTexture *b, const cha
     (void)d; (void)b; (void)t;
 }
 
+static void AssignLocked(SDL_GPUDevice *result);   /* gx2_lock.c */
+
 /* CreateDevice goes last: ASSIGN_DRIVER needs to see all the functions. */
 static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, SDL_PropertiesID props)
 {
@@ -857,8 +876,16 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
         SDL_free(result);
         return NULL;
     }
+    g_gx2d_lock = SDL_CreateMutex();
+    if (!g_gx2d_lock) {
+        SDL_free(r);
+        SDL_free(result);
+        return NULL;
+    }
     r->vdev = vdev;
     r->vdata = (SDL_VideoData *)vdev->internal;
+    g_gx2d_core = OSGetCoreId();
+    g_gx2d_foreground = true;
     g_gx2d_vdata = r->vdata;
     r->ubo_region_size = GX2D_UboRegionSize();
     SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "GX2 uniform ring: %d x %u KiB", GX2D_UBO_REGIONS, (unsigned)(r->ubo_region_size / 1024));
@@ -868,6 +895,8 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     r->ubo_ring = GX2D_Alloc(GX2D_UBO_REGIONS * r->ubo_region_size, GX2_UNIFORM_BLOCK_ALIGNMENT);
     if (!r->ubo_ring) {
         SDL_SetError("SDL_gpu/GX2: out of memory for the uniform ring buffer");
+        SDL_DestroyMutex(g_gx2d_lock);
+        g_gx2d_lock = NULL;
         g_gx2d_vdata = NULL;
         SDL_free(r);
         SDL_free(result);
@@ -876,6 +905,8 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     r->ctx = (GX2ContextState *)memalign(GX2_CONTEXT_STATE_ALIGNMENT, sizeof(GX2ContextState)); /* not SDL_memalign, as in the video driver */
     if (!r->ctx) {
         SDL_SetError("SDL_gpu/GX2: out of memory for the context state");
+        SDL_DestroyMutex(g_gx2d_lock);
+        g_gx2d_lock = NULL;
         GX2D_Free(r->ubo_ring);
         g_gx2d_vdata = NULL;
         SDL_free(r);
@@ -896,6 +927,7 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     SDL_SetStringProperty(r->props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "SDL GX2 backend (src/gpu/gx2)");
 
     ASSIGN_DRIVER(GX2D)
+    AssignLocked(result);
     result->driverData = (SDL_GPURenderer *)r;
     result->shader_formats = SDL_GPU_SHADERFORMAT_PRIVATE;   /* .gsh (GFD) from CafeGLSL */
     result->debug_mode = debug_mode;

@@ -1161,7 +1161,7 @@ static void GX2D_UploadToBuffer(SDL_GPUCommandBuffer *commandBuffer, const SDL_G
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: upload to buffer with a NULL buffer or transfer buffer (did its creation fail?)");
         return;
     }
-    if (GX2D_BehindDownload(r)) {
+    if (GX2D_QueueBuffers(r)) {
         GX2DWork w;
         SDL_zero(w);
         w.type = GX2D_WORK_UPLOAD_BUFFER;
@@ -1281,7 +1281,7 @@ static void GX2D_CopyBufferToBuffer(SDL_GPUCommandBuffer *commandBuffer, const S
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: copy with a NULL buffer (did its creation fail?)");
         return;
     }
-    if (GX2D_BehindDownload(cb->r)) {
+    if (GX2D_QueueBuffers(cb->r)) {
         GX2DWork w;
         SDL_zero(w);
         w.type = GX2D_WORK_COPY_BUFFER;
@@ -1407,7 +1407,7 @@ static void GX2D_DownloadFromBuffer(SDL_GPUCommandBuffer *commandBuffer, const S
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: download of buffer with a NULL buffer or transfer buffer");
         return;
     }
-    if (GX2D_BehindDownload(cb->r)) {
+    if (GX2D_QueueBuffers(cb->r)) {
         GX2DWork w;
         SDL_zero(w);
         w.type = GX2D_WORK_DOWNLOAD_BUFFER;

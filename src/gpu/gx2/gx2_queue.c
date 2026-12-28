@@ -19,14 +19,14 @@
   3. This notice may not be removed or altered from any source distribution.
 */
 
-/* Texture work of the SDL_gpu -> GX2 driver issued without the foreground: it is queued, and recorded when the foreground
- * is back. Compiled inside gx2_driver.c (single translation unit), after gx2_blit.c and before gx2_device.c. */
+/* Work of the SDL_gpu -> GX2 driver issued without the foreground, or from a core that is not GX2's: it is queued, and recorded
+ * when the foreground is back, or by the next call from GX2's core. Everything here runs with the lock held. Compiled inside gx2_driver.c (single translation unit), after gx2_blit.c and before gx2_device.c. */
 
 static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);   /* gx2_device.c */
 
-bool GX2D_BehindDownload(const GX2DRenderer *r)
+bool GX2D_QueueBuffers(const GX2DRenderer *r)
 {
-    return !GX2D_GpuUsable() && r->download_done != r->download_seq;
+    return !GX2D_GpuUsable() && (g_gx2d_foreground || r->download_done != r->download_seq);
 }
 
 static void DownloadFailed(GX2DRenderer *r, Uint32 seq)
@@ -117,7 +117,7 @@ static void FinishWork(GX2DRenderer *r, GX2DWork *w)
     GX2D_Free(w->data);
 }
 
-/* Records, in the order it was issued, what was asked for without the foreground. */
+/* Records, in the order it was issued, what was queued. */
 static void ReplayWork(GX2DRenderer *r)
 {
     if ((!r->num_work && r->download_done == r->download_seq) || !GX2D_GpuUsable()) {
@@ -184,4 +184,20 @@ static void ReplayWork(GX2DRenderer *r)
     r->pass_cb = pass_cb;   /* the internal passes of the mipmaps cleared it */
     GX2SetContextState(r->ctx);
     GX2D_Flush();
+}
+
+/* Takes the lock. On GX2's core, what other cores queued runs before anything new (not inside a render pass, whose state it
+ * would change: it waits for the next call outside it). */
+static void Enter(GX2DRenderer *r)
+{
+    SDL_LockMutex(g_gx2d_lock);
+    if ((r->num_work || g_gx2d_skipped || r->download_done != r->download_seq) && !r->pass_cb && GX2D_GpuUsable()) {
+        GX2D_InvalidateSkipped();
+        ReplayWork(r);
+    }
+}
+
+static void Leave(void)
+{
+    SDL_UnlockMutex(g_gx2d_lock);
 }

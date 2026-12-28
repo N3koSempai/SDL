@@ -503,7 +503,9 @@ static void GX2D_EndRenderPass(SDL_GPUCommandBuffer *commandBuffer)
     cb->pass_num_colors = 0;
     cb->pipeline = NULL;
     cb->pass_dropped = false;
-    r->pass_cb = NULL;
+    if (r->pass_cb == cb) {   /* a dropped pass is not in it: another thread may have one open */
+        r->pass_cb = NULL;
+    }
 }
 
 static void GX2D_BindGraphicsPipeline(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUGraphicsPipeline *pipeline)
