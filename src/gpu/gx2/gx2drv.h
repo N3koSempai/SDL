@@ -65,6 +65,9 @@
 #define GX2D_MAX_STORAGE     8   /* storage buffers or textures per stage; they share the 16-entry resource bank with the samplers */
 #define GX2D_MAX_CMDBUFS     8
 #define GX2D_MAX_WINDOWS     2
+/* Limits of the background queue. Work beyond them is dropped with an error, as when there is no memory for it. */
+#define GX2D_MAX_WORK        8192
+#define GX2D_MAX_WORK_BYTES  (256u * 1024 * 1024)   /* contents of the uploads */
 
 /* Explicit "not supported" message: never a hang. */
 #define GX2D_UNSUPPORTED(what) SDL_SetError("SDL_gpu/GX2: not supported: %s", what)
@@ -261,6 +264,7 @@ typedef struct GX2DWork
     GX2DTransferBuffer *tb;    /* download destination */
     Uint32 download_seq;       /* download: its place in the sequence */
     void *data;                /* upload: the contents, tightly packed, copied when the call was made */
+    Uint32 size;               /* bytes of data */
     GX2DTransferBuffer *src_tb;    /* upload from the destination of a queued download: read when the entry runs instead */
     GX2DBuffer *buf, *buf2;    /* upload destination, copy source or download source; copy destination */
     union
@@ -387,7 +391,8 @@ struct GX2DRenderer
     GX2DDeferred *deferred;
     Uint32 num_deferred, deferred_cap;
     GX2DWork *work;                /* queued in the background, see GX2DWork */
-    Uint32 num_work, work_cap;
+    Uint32 num_work, work_cap, work_bytes;
+    bool work_full;                /* the limit has been logged since the queue last ran */
     GX2DCommandBuffer replay_cb;   /* records the queued work */
     Uint32 download_seq;           /* downloads queued so far */
     Uint32 download_done;          /* ... and how many of them have run */
@@ -428,6 +433,7 @@ void *GX2D_RingAlloc(GX2DRenderer *r, Uint32 size);
 /* gx2_resource.c */
 void GX2D_QueueDownload(GX2DCommandBuffer *cb, const GX2DDownload *d);
 void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w);   /* gx2_queue.c */
+bool GX2D_AllocWorkData(GX2DRenderer *r, GX2DWork *w, Uint32 size);   /* gx2_queue.c */
 
 /* The CPU does the buffer work, so without the foreground it can be done at once, unless a download is still to run: work that
  * may read what it brings, or be overwritten by it, has to run after it. From another core it is always queued: the GPU may be

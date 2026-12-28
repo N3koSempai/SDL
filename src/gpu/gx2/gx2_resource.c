@@ -1082,9 +1082,7 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     /* the application may reuse the transfer buffer: the region is copied now */
     w.u.upload.row = row;
     w.u.upload.rows = bh;
-    w.data = GX2D_Alloc(row * bh * nslices, 0x40);
-    if (!w.data) {
-        SDL_SetError("SDL_gpu/GX2: out of memory to keep an upload until the foreground is back");
+    if (!GX2D_AllocWorkData(cb->r, &w, row * bh * nslices)) {
         return;
     }
     for (Uint32 z = 0; z < nslices; z++) {
@@ -1171,9 +1169,7 @@ static void GX2D_UploadToBuffer(SDL_GPUCommandBuffer *commandBuffer, const SDL_G
             w.src_tb = tb;
             w.u.upload_buffer.offset = src->offset;
         } else {
-            w.data = GX2D_Alloc(dst->size, 0x40);
-            if (!w.data) {
-                SDL_SetError("SDL_gpu/GX2: out of memory to keep an upload until the foreground is back");
+            if (!GX2D_AllocWorkData(r, &w, dst->size)) {
                 return;
             }
             SDL_memcpy(w.data, (const Uint8 *)tb->data + src->offset, dst->size);

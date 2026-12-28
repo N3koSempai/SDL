@@ -61,6 +61,102 @@ static void CountDownload(GX2DCommandBuffer *cb)
     cb->download_seq = seq;
 }
 
+static void FinishWork(GX2DRenderer *r, GX2DWork *w);
+
+static void RemoveWork(GX2DRenderer *r, Uint32 i)
+{
+    GX2DWork w = r->work[i];
+    r->num_work--;
+    SDL_memmove(&r->work[i], &r->work[i + 1], (r->num_work - i) * sizeof(*r->work));
+    FinishWork(r, &w);
+}
+
+static bool SpanCovers(Uint32 a, Uint32 a_size, Uint32 b, Uint32 b_size)
+{
+    return a <= b && b - a <= a_size && b_size <= a_size - (b - a);
+}
+
+/* True if `w` writes everything that `e`, of the same type and on the same resource, wrote. */
+static bool Overwrites(const GX2DWork *w, const GX2DWork *e)
+{
+    if (w->type == GX2D_WORK_UPLOAD) {
+        const SDL_GPUTextureRegion *a = &w->u.upload.dst, *b = &e->u.upload.dst;
+        return a->mip_level == b->mip_level && a->layer == b->layer && SpanCovers(a->x, a->w, b->x, b->w) &&
+               SpanCovers(a->y, a->h, b->y, b->h) && SpanCovers(a->z, SDL_max(a->d, 1u), b->z, SDL_max(b->d, 1u));
+    }
+    if (w->type == GX2D_WORK_UPLOAD_BUFFER) {
+        const SDL_GPUBufferRegion *a = &w->u.upload_buffer.dst, *b = &e->u.upload_buffer.dst;
+        return SpanCovers(a->offset, a->size, b->offset, b->size);
+    }
+    return w->type == GX2D_WORK_MIPMAPS;
+}
+
+/* Removes the uploads (or the mipmap generation) before entry `end` that `w` makes useless: it writes the same again and
+ * nothing in between uses it. An application that updates a texture every frame leaves only the last update. */
+static void DropSuperseded(GX2DRenderer *r, const GX2DWork *w, Uint32 end)
+{
+    if (w->type != GX2D_WORK_UPLOAD && w->type != GX2D_WORK_UPLOAD_BUFFER && w->type != GX2D_WORK_MIPMAPS) {
+        return;
+    }
+    for (Uint32 i = end; i-- > 0;) {
+        const GX2DWork *e = &r->work[i];
+        const bool uses = w->tex ? (e->tex == w->tex || e->tex2 == w->tex) : (e->buf == w->buf || e->buf2 == w->buf);
+        if (!uses) {
+            continue;
+        }
+        if (e->type != w->type) {
+            if (w->type == GX2D_WORK_MIPMAPS && e->type == GX2D_WORK_UPLOAD) {
+                continue;   /* it does not read the mipmaps */
+            }
+            return;
+        }
+        if (!Overwrites(w, e)) {
+            continue;
+        }
+        RemoveWork(r, i);
+        if (w->type == GX2D_WORK_MIPMAPS) {
+            /* that read the uploads before it: the ones after it may replace them now */
+            for (Uint32 k = r->num_work; k-- > i;) {
+                const GX2DWork up = r->work[k];
+                if (up.type == GX2D_WORK_UPLOAD && up.tex == w->tex) {
+                    const Uint32 before = r->num_work;
+                    DropSuperseded(r, &up, k);
+                    k -= before - r->num_work;
+                    if (k < i) {
+                        break;
+                    }
+                }
+            }
+            return;   /* the same was done when that one was queued */
+        }
+    }
+}
+
+static void QueueFull(GX2DRenderer *r)
+{
+    SDL_SetError("SDL_gpu/GX2: too much work queued until the foreground is back");
+    if (!r->work_full) {
+        r->work_full = true;
+        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: too much work queued until the foreground is back: the rest is dropped");
+    }
+}
+
+/* Memory for the contents of an upload, whose destination is already set. What it replaces is freed first. */
+bool GX2D_AllocWorkData(GX2DRenderer *r, GX2DWork *w, Uint32 size)
+{
+    DropSuperseded(r, w, r->num_work);
+    if (r->num_work >= GX2D_MAX_WORK || size > GX2D_MAX_WORK_BYTES - r->work_bytes) {
+        QueueFull(r);
+        return false;
+    }
+    w->data = GX2D_Alloc(size, 0x40);
+    if (!w->data) {
+        return SDL_SetError("SDL_gpu/GX2: out of memory to keep an upload until the foreground is back");
+    }
+    w->size = size;
+    return true;
+}
+
 /* Appends work issued without the foreground. The textures and buffers it uses stay alive until it has run.
  * The contents of a swapchain texture do not survive HOME, so work on one is dropped, as the draws are. */
 void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
@@ -70,15 +166,23 @@ void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
         GX2D_Free(w->data);
         return;
     }
+    if (!w->data) {
+        DropSuperseded(r, w, r->num_work);
+    }
     if (r->num_work == r->work_cap) {
+        const bool full = r->num_work >= GX2D_MAX_WORK;
         Uint32 cap = r->work_cap ? r->work_cap * 2 : 16;
-        GX2DWork *n = (GX2DWork *)SDL_realloc(r->work, cap * sizeof(*n));
+        GX2DWork *n = full ? NULL : (GX2DWork *)SDL_realloc(r->work, cap * sizeof(*n));
         if (!n) {
             GX2D_Free(w->data);
+            if (full) {
+                QueueFull(r);
+            } else {
+                SDL_SetError("SDL_gpu/GX2: out of memory to keep work until the foreground is back");
+            }
             if (w->tb) {
                 CountDownload(cb);
                 DownloadFailed(r, r->download_seq);
-                SDL_SetError("SDL_gpu/GX2: out of memory to keep a download until the foreground is back");
             }
             return;
         }
@@ -86,6 +190,7 @@ void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
         r->work_cap = cap;
     }
     r->work[r->num_work++] = *w;
+    r->work_bytes += w->size;
     if (w->tex) {
         w->tex->queued++;
     }
@@ -130,6 +235,7 @@ static void FinishWork(GX2DRenderer *r, GX2DWork *w)
         }
     }
     GX2D_Free(w->data);
+    r->work_bytes -= w->size;
 }
 
 /* Records, in the order it was issued, what was queued. */
@@ -192,6 +298,7 @@ static void ReplayWork(GX2DRenderer *r)
         FinishWork(r, w);
     }
     r->num_work = 0;
+    r->work_full = false;
     r->download_done = r->download_seq;
     r->pass_cb = pass_cb;   /* the internal passes of the mipmaps cleared it */
     GX2SetContextState(r->ctx);
