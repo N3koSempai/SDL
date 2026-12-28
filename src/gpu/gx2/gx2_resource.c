@@ -857,38 +857,6 @@ static void FreeStagingFn(GX2DRenderer *r, void *p)
     SDL_free(f);
 }
 
-/* Appends work issued without the foreground. The textures and the transfer buffer stay alive until it has run.
- * The contents of a swapchain texture do not survive HOME, so work on one is dropped, as the draws are. */
-static void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
-{
-    GX2DRenderer *r = cb->r;
-    if ((w->tex && w->tex->is_swapchain) || (w->tex2 && w->tex2->is_swapchain)) {
-        GX2D_Free(w->data);
-        return;
-    }
-    if (r->num_work == r->work_cap) {
-        Uint32 cap = r->work_cap ? r->work_cap * 2 : 16;
-        GX2DWork *n = (GX2DWork *)SDL_realloc(r->work, cap * sizeof(*n));
-        if (!n) {
-            GX2D_Free(w->data);
-            return;
-        }
-        r->work = n;
-        r->work_cap = cap;
-    }
-    r->work[r->num_work++] = *w;
-    if (w->tex) {
-        w->tex->queued++;
-    }
-    if (w->tex2) {
-        w->tex2->queued++;
-    }
-    if (w->tb) {
-        w->tb->queued++;
-        cb->download_seq = ++r->download_seq;
-    }
-}
-
 static Uint32 MipDim(Uint32 v, Uint32 level)
 {
     v >>= level;
@@ -1098,7 +1066,9 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     SDL_zero(w);
     w.type = GX2D_WORK_UPLOAD;
     w.tex = t;
-    w.u.upload = *dst;
+    w.u.upload.dst = *dst;
+    w.u.upload.row = row;
+    w.u.upload.rows = bh;
     w.data = GX2D_Alloc(row * bh * nslices, 0x40);
     if (!w.data) {
         SDL_SetError("SDL_gpu/GX2: out of memory to keep an upload until the foreground is back");

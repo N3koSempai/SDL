@@ -193,74 +193,6 @@ bool GX2D_EnsureNullResources(GX2DRenderer *r)
     return true;
 }
 
-/* ---------- work queued in the background ---------- */
-
-static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);
-
-/* The entry no longer uses its resources: those the application released meanwhile are released now. */
-static void FinishWork(GX2DRenderer *r, GX2DWork *w)
-{
-    GX2DTexture *tex[2] = {w->tex, w->tex2};
-    for (int i = 0; i < 2; i++) {
-        if (tex[i] && --tex[i]->queued == 0 && tex[i]->released) {
-            GX2D_ReleaseTexture((SDL_GPURenderer *)r, (SDL_GPUTexture *)tex[i]);
-        }
-    }
-    if (w->tb && --w->tb->queued == 0 && w->tb->released) {
-        GX2D_ReleaseTransferBuffer((SDL_GPURenderer *)r, (SDL_GPUTransferBuffer *)w->tb);
-    }
-    GX2D_Free(w->data);
-}
-
-/* Records, in the order it was issued, what was asked for without the foreground. */
-static void ReplayWork(GX2DRenderer *r)
-{
-    if (!r->num_work || !GX2D_GpuUsable()) {
-        return;
-    }
-    GX2DCommandBuffer *cb = &r->replay_cb, *pass_cb = r->pass_cb;
-    SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)cb;
-    GX2SetContextState(r->ctx);   /* the video driver left its own current */
-    for (Uint32 i = 0; i < r->num_work; i++) {
-        GX2DWork *w = &r->work[i];
-        GX2DDownload *dl = cb->downloads;
-        const Uint32 cap = cb->download_cap;
-        SDL_zerop(cb);
-        cb->r = r;
-        cb->downloads = dl;
-        cb->download_cap = cap;
-        switch (w->type) {
-        case GX2D_WORK_UPLOAD: {
-            GX2SurfaceFormat gf;
-            bool depth, comp, srgb;
-            Uint32 bpp;
-            int sw;
-            uint32_t cm;
-            GX2D_FormatInfo(w->tex->common.info.format, &gf, &depth, &bpp, &comp, &sw, &cm, &srgb);
-            const Uint32 bw = BlockCount(w->u.upload.w, comp), bh = BlockCount(w->u.upload.h, comp);
-            UploadTexels(cb, w->tex, (const Uint8 *)w->data, bw * bpp, bh, &w->u.upload);
-            break;
-        }
-        case GX2D_WORK_COPY:
-            GX2D_CopyTextureToTexture(c, &w->u.copy.src, &w->u.copy.dst, w->u.copy.w, w->u.copy.h, w->u.copy.d, false);
-            break;
-        case GX2D_WORK_DOWNLOAD:
-            GX2D_DownloadFromTexture(c, &w->u.download.src, &w->u.download.dst);
-            GX2D_FlushDownloads(cb);
-            break;
-        case GX2D_WORK_MIPMAPS:
-            GX2D_GenerateMipmaps(c, (SDL_GPUTexture *)w->tex);
-            break;
-        }
-        FinishWork(r, w);
-    }
-    r->num_work = 0;
-    r->download_done = r->download_seq;
-    r->pass_cb = pass_cb;   /* the internal passes of the mipmaps cleared it */
-    GX2SetContextState(r->ctx);
-    GX2D_Flush();
-}
-
 /* True while a download it covers has not run. */
 static bool FencePending(const GX2DRenderer *r, const GX2DFence *f)
 {
@@ -557,8 +489,6 @@ static bool GX2D_WaitAndAcquireSwapchainTexture(SDL_GPUCommandBuffer *cb, SDL_Wi
 {
     return GX2D_AcquireSwapchainTexture(cb, window, tex, w, h);
 }
-
-static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);
 
 static void GX2D_PresentIfReady(GX2DCommandBuffer *cb)
 {

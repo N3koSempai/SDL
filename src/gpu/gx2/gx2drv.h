@@ -245,7 +245,7 @@ typedef struct GX2DWork
     void *data;                /* upload: the texels, tightly packed, copied when the call was made */
     union
     {
-        SDL_GPUTextureRegion upload;
+        struct { SDL_GPUTextureRegion dst; Uint32 row, rows; } upload;   /* bytes per row and rows per slice of `data` */
         struct { SDL_GPUTextureLocation src, dst; Uint32 w, h, d; } copy;
         struct { SDL_GPUTextureRegion src; SDL_GPUTextureTransferInfo dst; } download;
     } u;
@@ -399,6 +399,7 @@ void *GX2D_RingAlloc(GX2DRenderer *r, Uint32 size);
 
 /* gx2_resource.c */
 void GX2D_QueueDownload(GX2DCommandBuffer *cb, const GX2DDownload *d);
+void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w);   /* gx2_queue.c */
 void GX2D_TextureTouched(GX2DCommandBuffer *cb, GX2DTexture *t);
 bool GX2D_IsBGRA(SDL_GPUTextureFormat format);
 void GX2D_InitColorBuffer(GX2ColorBuffer *cbuf, SDL_GPUTextureFormat format);

@@ -25,4 +25,5 @@
 #include "gx2_render.c"
 #include "gx2_compute.c"
 #include "gx2_blit.c"
+#include "gx2_queue.c"
 #include "gx2_device.c"

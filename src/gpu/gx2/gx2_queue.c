@@ -1,0 +1,113 @@
+/*
+  Simple DirectMedia Layer
+  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+*/
+
+/* Texture work of the SDL_gpu -> GX2 driver issued without the foreground: it is queued, and recorded when the foreground
+ * is back. Compiled inside gx2_driver.c (single translation unit), after gx2_blit.c and before gx2_device.c. */
+
+static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);   /* gx2_device.c */
+
+/* Appends work issued without the foreground. The textures and the transfer buffer stay alive until it has run.
+ * The contents of a swapchain texture do not survive HOME, so work on one is dropped, as the draws are. */
+void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
+{
+    GX2DRenderer *r = cb->r;
+    if ((w->tex && w->tex->is_swapchain) || (w->tex2 && w->tex2->is_swapchain)) {
+        GX2D_Free(w->data);
+        return;
+    }
+    if (r->num_work == r->work_cap) {
+        Uint32 cap = r->work_cap ? r->work_cap * 2 : 16;
+        GX2DWork *n = (GX2DWork *)SDL_realloc(r->work, cap * sizeof(*n));
+        if (!n) {
+            GX2D_Free(w->data);
+            return;
+        }
+        r->work = n;
+        r->work_cap = cap;
+    }
+    r->work[r->num_work++] = *w;
+    if (w->tex) {
+        w->tex->queued++;
+    }
+    if (w->tex2) {
+        w->tex2->queued++;
+    }
+    if (w->tb) {
+        w->tb->queued++;
+        cb->download_seq = ++r->download_seq;
+    }
+}
+
+/* The entry no longer uses its resources: those the application released meanwhile are released now. */
+static void FinishWork(GX2DRenderer *r, GX2DWork *w)
+{
+    GX2DTexture *tex[2] = {w->tex, w->tex2};
+    for (int i = 0; i < 2; i++) {
+        if (tex[i] && --tex[i]->queued == 0 && tex[i]->released) {
+            GX2D_ReleaseTexture((SDL_GPURenderer *)r, (SDL_GPUTexture *)tex[i]);
+        }
+    }
+    if (w->tb && --w->tb->queued == 0 && w->tb->released) {
+        GX2D_ReleaseTransferBuffer((SDL_GPURenderer *)r, (SDL_GPUTransferBuffer *)w->tb);
+    }
+    GX2D_Free(w->data);
+}
+
+/* Records, in the order it was issued, what was asked for without the foreground. */
+static void ReplayWork(GX2DRenderer *r)
+{
+    if (!r->num_work || !GX2D_GpuUsable()) {
+        return;
+    }
+    GX2DCommandBuffer *cb = &r->replay_cb, *pass_cb = r->pass_cb;
+    SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)cb;
+    GX2SetContextState(r->ctx);   /* the video driver left its own current */
+    for (Uint32 i = 0; i < r->num_work; i++) {
+        GX2DWork *w = &r->work[i];
+        GX2DDownload *dl = cb->downloads;
+        const Uint32 cap = cb->download_cap;
+        SDL_zerop(cb);
+        cb->r = r;
+        cb->downloads = dl;
+        cb->download_cap = cap;
+        switch (w->type) {
+        case GX2D_WORK_UPLOAD:
+            UploadTexels(cb, w->tex, (const Uint8 *)w->data, w->u.upload.row, w->u.upload.rows, &w->u.upload.dst);
+            break;
+        case GX2D_WORK_COPY:
+            GX2D_CopyTextureToTexture(c, &w->u.copy.src, &w->u.copy.dst, w->u.copy.w, w->u.copy.h, w->u.copy.d, false);
+            break;
+        case GX2D_WORK_DOWNLOAD:
+            GX2D_DownloadFromTexture(c, &w->u.download.src, &w->u.download.dst);
+            GX2D_FlushDownloads(cb);
+            break;
+        case GX2D_WORK_MIPMAPS:
+            GX2D_GenerateMipmaps(c, (SDL_GPUTexture *)w->tex);
+            break;
+        }
+        FinishWork(r, w);
+    }
+    r->num_work = 0;
+    r->download_done = r->download_seq;
+    r->pass_cb = pass_cb;   /* the internal passes of the mipmaps cleared it */
+    GX2SetContextState(r->ctx);
+    GX2D_Flush();
+}
