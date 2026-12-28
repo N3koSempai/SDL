@@ -203,12 +203,6 @@ static bool FencePending(const GX2DRenderer *r, const GX2DFence *f)
     return (Sint32)(f->download_seq - r->download_done) > 0;
 }
 
-/* True if a download it covers could not be run: the transfer buffer does not hold its data. */
-static bool FenceFailed(const GX2DRenderer *r, const GX2DFence *f)
-{
-    return (Sint32)(r->download_failed - f->download_from) > 0 && (Sint32)(f->download_seq - r->download_failed) >= 0;
-}
-
 /* ---------- device ---------- */
 
 static void GX2D_ForegroundListener(bool acquired, void *userdata)
@@ -588,6 +582,13 @@ static SDL_GPUFence *GX2D_SubmitAndAcquireFence(SDL_GPUCommandBuffer *commandBuf
     if (cb->download_seq && (Sint32)(cb->download_from - f->download_from) < 0) {
         f->download_from = cb->download_from;   /* recorded in the background, submitted after it */
     }
+    /* what failed before there was a fence */
+    f->download_failed = cb->download_failed || CoversDownload(cb->r->download_done, f->download_seq, cb->r->download_failed);
+    f->next = cb->r->fences;
+    if (f->next) {
+        f->next->prev = f;
+    }
+    cb->r->fences = f;
     return (SDL_GPUFence *)f;
 }
 
@@ -623,7 +624,7 @@ static bool GX2D_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GP
         const GX2DFence *f = (const GX2DFence *)fences[i];
         if (FencePending(r, f)) {
             pending++;
-        } else if (FenceFailed(r, f)) {
+        } else if (f->download_failed) {
             failed++;
         } else if (waitAll) {
             if (f->ts > best) {
@@ -658,8 +659,16 @@ static bool GX2D_QueryFence(SDL_GPURenderer *driverData, SDL_GPUFence *fence)
 
 static void GX2D_ReleaseFence(SDL_GPURenderer *driverData, SDL_GPUFence *fence)
 {
-    (void)driverData;
-    SDL_free(fence);
+    GX2DFence *f = (GX2DFence *)fence;
+    if (f->next) {
+        f->next->prev = f->prev;
+    }
+    if (f->prev) {
+        f->prev->next = f->next;
+    } else {
+        ((GX2DRenderer *)driverData)->fences = f->next;
+    }
+    SDL_free(f);
 }
 
 /* ---------- downloads (completed in Submit) ---------- */

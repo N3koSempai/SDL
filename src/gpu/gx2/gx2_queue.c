@@ -29,8 +29,22 @@ bool GX2D_QueueBuffers(const GX2DRenderer *r)
     return !GX2D_GpuUsable() && (g_gx2d_foreground || r->download_done != r->download_seq);
 }
 
+static bool CoversDownload(Uint32 from, Uint32 to, Uint32 seq)
+{
+    return (Sint32)(seq - from) > 0 && (Sint32)(to - seq) >= 0;
+}
+
+/* Every fence that covers it is told, and every command buffer still to be submitted. A fence created later, while the
+ * download is still in the sequence, looks at download_failed: it covers from the oldest on, so the first is enough. */
 static void DownloadFailed(GX2DRenderer *r, Uint32 seq)
 {
+    for (GX2DFence *f = r->fences; f; f = f->next) {
+        f->download_failed |= CoversDownload(f->download_from, f->download_seq, seq);
+    }
+    for (int i = 0; i < GX2D_MAX_CMDBUFS; i++) {
+        GX2DCommandBuffer *cb = &r->cmdbufs[i];
+        cb->download_failed |= cb->used && CoversDownload(cb->download_from, cb->download_seq, seq);
+    }
     if ((Sint32)(r->download_failed - r->download_done) <= 0) {
         r->download_failed = seq;
     }
@@ -90,6 +104,7 @@ void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
     if (w->tb) {
         w->tb->queued++;
         CountDownload(cb);
+        r->work[r->num_work - 1].download_seq = cb->download_seq;
     }
 }
 
@@ -126,7 +141,6 @@ static void ReplayWork(GX2DRenderer *r)
     GX2DCommandBuffer *cb = &r->replay_cb, *pass_cb = r->pass_cb;
     SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)cb;
     GX2SetContextState(r->ctx);   /* the video driver left its own current */
-    Uint32 download = r->download_done;
     for (Uint32 i = 0; i < r->num_work; i++) {
         GX2DWork *w = &r->work[i];
         GX2DDownload *dl = cb->downloads;
@@ -156,9 +170,8 @@ static void ReplayWork(GX2DRenderer *r)
             break;
         case GX2D_WORK_DOWNLOAD_BUFFER:
             GX2D_DownloadFromBuffer(c, &w->u.download_buffer.src, &w->u.download_buffer.dst);
-            download++;
             if (!cb->num_downloads) {
-                DownloadFailed(r, download);
+                DownloadFailed(r, w->download_seq);
             }
             GX2D_FlushDownloads(cb);
             break;
@@ -167,9 +180,8 @@ static void ReplayWork(GX2DRenderer *r)
             break;
         case GX2D_WORK_DOWNLOAD:
             GX2D_DownloadFromTexture(c, &w->u.download.src, &w->u.download.dst);
-            download++;
             if (!cb->num_downloads) {
-                DownloadFailed(r, download);   /* no memory for it, or the texture lost its own */
+                DownloadFailed(r, w->download_seq);   /* no memory for it, or the texture lost its own */
             }
             GX2D_FlushDownloads(cb);
             break;
