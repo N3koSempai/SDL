@@ -377,7 +377,6 @@ static void GX2D_BeginRenderPass(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     if (ds && ds->texture) {
         GX2DTexture *t = (GX2DTexture *)ds->texture;
         if (!t->surface.image) {
-            SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: depth target has no memory (MEM1 lost)");
             cb->pass_dropped = true;
             return;
         }
