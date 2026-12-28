@@ -169,6 +169,11 @@ static void FreeBufferStruct(GX2DRenderer *r, void *p)
 
 static void GX2D_ReleaseBuffer(SDL_GPURenderer *driverData, SDL_GPUBuffer *buffer)
 {
+    GX2DBuffer *b = (GX2DBuffer *)buffer;
+    if (b->queued) {
+        b->released = true;   /* released when the queued work has run */
+        return;
+    }
     GX2D_Defer((GX2DRenderer *)driverData, FreeBufferStruct, buffer);
 }
 
@@ -1060,13 +1065,21 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
         UploadTexels(cb, t, texels, srow, srows, dst);
         return;
     }
-    /* the application may reuse the transfer buffer: the region is copied now */
     const Uint32 nslices = dst->d ? dst->d : 1, row = bw * bpp;
     GX2DWork w;
     SDL_zero(w);
     w.type = GX2D_WORK_UPLOAD;
     w.tex = t;
     w.u.upload.dst = *dst;
+    if (tb->queued) {   /* a queued download writes it: it is read after that has run */
+        w.src_tb = tb;
+        w.u.upload.row = srow;
+        w.u.upload.rows = srows;
+        w.u.upload.offset = src->offset;
+        GX2D_QueueWork(cb, &w);
+        return;
+    }
+    /* the application may reuse the transfer buffer: the region is copied now */
     w.u.upload.row = row;
     w.u.upload.rows = bh;
     w.data = GX2D_Alloc(row * bh * nslices, 0x40);
@@ -1146,6 +1159,26 @@ static void GX2D_UploadToBuffer(SDL_GPUCommandBuffer *commandBuffer, const SDL_G
     GX2DTransferBuffer *tb = (GX2DTransferBuffer *)src->transfer_buffer;
     if (!b || !tb) {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: upload to buffer with a NULL buffer or transfer buffer (did its creation fail?)");
+        return;
+    }
+    if (GX2D_BehindDownload(r)) {
+        GX2DWork w;
+        SDL_zero(w);
+        w.type = GX2D_WORK_UPLOAD_BUFFER;
+        w.buf = b;
+        w.u.upload_buffer.dst = *dst;
+        if (tb->queued) {
+            w.src_tb = tb;
+            w.u.upload_buffer.offset = src->offset;
+        } else {
+            w.data = GX2D_Alloc(dst->size, 0x40);
+            if (!w.data) {
+                SDL_SetError("SDL_gpu/GX2: out of memory to keep an upload until the foreground is back");
+                return;
+            }
+            SDL_memcpy(w.data, (const Uint8 *)tb->data + src->offset, dst->size);
+        }
+        GX2D_QueueWork(cb, &w);
         return;
     }
     const bool compute_busy = b->gpu_written || b->compute_read_epoch == r->submit_epoch + 1;
@@ -1246,6 +1279,18 @@ static void GX2D_CopyBufferToBuffer(SDL_GPUCommandBuffer *commandBuffer, const S
     GX2DBuffer *s = (GX2DBuffer *)src->buffer, *t = (GX2DBuffer *)dst->buffer;
     if (!s || !t) {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: copy with a NULL buffer (did its creation fail?)");
+        return;
+    }
+    if (GX2D_BehindDownload(cb->r)) {
+        GX2DWork w;
+        SDL_zero(w);
+        w.type = GX2D_WORK_COPY_BUFFER;
+        w.buf = s;
+        w.buf2 = t;
+        w.u.copy_buffer.src = *src;
+        w.u.copy_buffer.dst = *dst;
+        w.u.copy_buffer.size = size;
+        GX2D_QueueWork(cb, &w);
         return;
     }
     WaitComputeWrite(s);
@@ -1360,6 +1405,17 @@ static void GX2D_DownloadFromBuffer(SDL_GPUCommandBuffer *commandBuffer, const S
     GX2DBuffer *b = (GX2DBuffer *)src->buffer;
     if (!b || !dst->transfer_buffer) {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: download of buffer with a NULL buffer or transfer buffer");
+        return;
+    }
+    if (GX2D_BehindDownload(cb->r)) {
+        GX2DWork w;
+        SDL_zero(w);
+        w.type = GX2D_WORK_DOWNLOAD_BUFFER;
+        w.buf = b;
+        w.tb = (GX2DTransferBuffer *)dst->transfer_buffer;
+        w.u.download_buffer.src = *src;
+        w.u.download_buffer.dst = *dst;
+        GX2D_QueueWork(cb, &w);
         return;
     }
     GX2DDownload d;

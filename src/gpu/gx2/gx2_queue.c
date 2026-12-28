@@ -24,6 +24,11 @@
 
 static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);   /* gx2_device.c */
 
+bool GX2D_BehindDownload(const GX2DRenderer *r)
+{
+    return !GX2D_GpuUsable() && r->download_done != r->download_seq;
+}
+
 static void DownloadFailed(GX2DRenderer *r, Uint32 seq)
 {
     if ((Sint32)(r->download_failed - r->download_done) <= 0) {
@@ -42,7 +47,7 @@ static void CountDownload(GX2DCommandBuffer *cb)
     cb->download_seq = seq;
 }
 
-/* Appends work issued without the foreground. The textures and the transfer buffer stay alive until it has run.
+/* Appends work issued without the foreground. The textures and buffers it uses stay alive until it has run.
  * The contents of a swapchain texture do not survive HOME, so work on one is dropped, as the draws are. */
 void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
 {
@@ -73,6 +78,15 @@ void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w)
     if (w->tex2) {
         w->tex2->queued++;
     }
+    if (w->src_tb) {
+        w->src_tb->queued++;
+    }
+    if (w->buf) {
+        w->buf->queued++;
+    }
+    if (w->buf2) {
+        w->buf2->queued++;
+    }
     if (w->tb) {
         w->tb->queued++;
         CountDownload(cb);
@@ -88,8 +102,17 @@ static void FinishWork(GX2DRenderer *r, GX2DWork *w)
             GX2D_ReleaseTexture((SDL_GPURenderer *)r, (SDL_GPUTexture *)tex[i]);
         }
     }
-    if (w->tb && --w->tb->queued == 0 && w->tb->released) {
-        GX2D_ReleaseTransferBuffer((SDL_GPURenderer *)r, (SDL_GPUTransferBuffer *)w->tb);
+    GX2DTransferBuffer *tb[2] = {w->tb, w->src_tb};
+    for (int i = 0; i < 2; i++) {
+        if (tb[i] && --tb[i]->queued == 0 && tb[i]->released) {
+            GX2D_ReleaseTransferBuffer((SDL_GPURenderer *)r, (SDL_GPUTransferBuffer *)tb[i]);
+        }
+    }
+    GX2DBuffer *buf[2] = {w->buf, w->buf2};
+    for (int i = 0; i < 2; i++) {
+        if (buf[i] && --buf[i]->queued == 0 && buf[i]->released) {
+            GX2D_ReleaseBuffer((SDL_GPURenderer *)r, (SDL_GPUBuffer *)buf[i]);
+        }
     }
     GX2D_Free(w->data);
 }
@@ -114,7 +137,30 @@ static void ReplayWork(GX2DRenderer *r)
         cb->download_cap = cap;
         switch (w->type) {
         case GX2D_WORK_UPLOAD:
-            UploadTexels(cb, w->tex, (const Uint8 *)w->data, w->u.upload.row, w->u.upload.rows, &w->u.upload.dst);
+            UploadTexels(cb, w->tex, w->src_tb ? (const Uint8 *)w->src_tb->data + w->u.upload.offset : (const Uint8 *)w->data,
+                         w->u.upload.row, w->u.upload.rows, &w->u.upload.dst);
+            break;
+        case GX2D_WORK_UPLOAD_BUFFER:
+        {
+            GX2DTransferBuffer copy;
+            SDL_zero(copy);
+            copy.data = w->data;
+            SDL_GPUTransferBufferLocation src;
+            src.transfer_buffer = (SDL_GPUTransferBuffer *)(w->src_tb ? w->src_tb : &copy);
+            src.offset = w->src_tb ? w->u.upload_buffer.offset : 0;
+            GX2D_UploadToBuffer(c, &src, &w->u.upload_buffer.dst, false);
+            break;
+        }
+        case GX2D_WORK_COPY_BUFFER:
+            GX2D_CopyBufferToBuffer(c, &w->u.copy_buffer.src, &w->u.copy_buffer.dst, w->u.copy_buffer.size, false);
+            break;
+        case GX2D_WORK_DOWNLOAD_BUFFER:
+            GX2D_DownloadFromBuffer(c, &w->u.download_buffer.src, &w->u.download_buffer.dst);
+            download++;
+            if (!cb->num_downloads) {
+                DownloadFailed(r, download);
+            }
+            GX2D_FlushDownloads(cb);
             break;
         case GX2D_WORK_COPY:
             GX2D_CopyTextureToTexture(c, &w->u.copy.src, &w->u.copy.dst, w->u.copy.w, w->u.copy.h, w->u.copy.d, false);

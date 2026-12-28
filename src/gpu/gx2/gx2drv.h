@@ -142,6 +142,8 @@ typedef struct GX2DBuffer
     Uint32 bound_epoch;       /* submit (epoch) that used it last: the CPU does not write it until that submit retires */
     Uint32 compute_read_epoch; /* submit that has a dispatch reading it: the CPU does not write it before that ran */
     bool gpu_written;         /* compute wrote it and the GPU may not have finished: the CPU waits before touching it */
+    Uint32 queued;            /* entries of the background queue that use it */
+    bool released;            /* released by the application while queued */
 } GX2DBuffer;
 
 typedef struct GX2DTransferBuffer
@@ -149,7 +151,7 @@ typedef struct GX2DTransferBuffer
     void *data;               /* MEM2 */
     Uint32 size;
     SDL_GPUTransferBufferUsage usage;
-    Uint32 queued;            /* entries of the background queue that write it */
+    Uint32 queued;            /* entries of the background queue that use it */
     bool released;            /* released by the application while queued */
 } GX2DTransferBuffer;
 
@@ -233,7 +235,10 @@ typedef enum GX2DWorkType
     GX2D_WORK_UPLOAD,
     GX2D_WORK_COPY,
     GX2D_WORK_DOWNLOAD,
-    GX2D_WORK_MIPMAPS
+    GX2D_WORK_MIPMAPS,
+    GX2D_WORK_UPLOAD_BUFFER,     /* the buffer work is only queued behind a queued download */
+    GX2D_WORK_COPY_BUFFER,
+    GX2D_WORK_DOWNLOAD_BUFFER
 } GX2DWorkType;
 
 typedef struct GX2DWork
@@ -242,10 +247,16 @@ typedef struct GX2DWork
     GX2DTexture *tex;          /* upload destination, copy source, download source or mipmapped texture */
     GX2DTexture *tex2;         /* copy destination */
     GX2DTransferBuffer *tb;    /* download destination */
-    void *data;                /* upload: the texels, tightly packed, copied when the call was made */
+    void *data;                /* upload: the contents, tightly packed, copied when the call was made */
+    GX2DTransferBuffer *src_tb;    /* upload from the destination of a queued download: read when the entry runs instead */
+    GX2DBuffer *buf, *buf2;    /* upload destination, copy source or download source; copy destination */
     union
     {
-        struct { SDL_GPUTextureRegion dst; Uint32 row, rows; } upload;   /* bytes per row and rows per slice of `data` */
+        /* bytes per row and rows per slice of the source; `offset` is into src_tb */
+        struct { SDL_GPUTextureRegion dst; Uint32 row, rows, offset; } upload;
+        struct { SDL_GPUBufferRegion dst; Uint32 offset; } upload_buffer;
+        struct { SDL_GPUBufferLocation src, dst; Uint32 size; } copy_buffer;
+        struct { SDL_GPUBufferRegion src; SDL_GPUTransferBufferLocation dst; } download_buffer;
         struct { SDL_GPUTextureLocation src, dst; Uint32 w, h, d; } copy;
         struct { SDL_GPUTextureRegion src; SDL_GPUTextureTransferInfo dst; } download;
     } u;
@@ -402,6 +413,10 @@ void *GX2D_RingAlloc(GX2DRenderer *r, Uint32 size);
 /* gx2_resource.c */
 void GX2D_QueueDownload(GX2DCommandBuffer *cb, const GX2DDownload *d);
 void GX2D_QueueWork(GX2DCommandBuffer *cb, const GX2DWork *w);   /* gx2_queue.c */
+
+/* Without the foreground and with a download still to run: work that may read what it brings, or be overwritten by it,
+ * has to run after it. */
+bool GX2D_BehindDownload(const GX2DRenderer *r);   /* gx2_queue.c */
 void GX2D_TextureTouched(GX2DCommandBuffer *cb, GX2DTexture *t);
 bool GX2D_IsBGRA(SDL_GPUTextureFormat format);
 void GX2D_InitColorBuffer(GX2ColorBuffer *cbuf, SDL_GPUTextureFormat format);
