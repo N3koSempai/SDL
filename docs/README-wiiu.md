@@ -178,9 +178,10 @@ released and regained from the event pump on that thread.
   and the following draws work, but whatever was in MEM1 (see
   `SDL_GPU_GX2_RT_MEMORY`), including the swapchain texture, loses what had
   been drawn before HOME.
-* An application that runs ProcUI itself keeps running without the foreground.
-  The driver is told about HOME from inside `ProcUIProcessMessages()`, so what
-  is said here applies to it too. A GPU device cannot be created meanwhile.
+* An application that runs ProcUI itself is covered too: the driver is told
+  about HOME from inside `ProcUIProcessMessages()`. Its threads on core 2 keep
+  running in the background, where what is said above applies to their calls.
+  A GPU device cannot be created meanwhile.
 * Only one GPU device can exist at a time.
 * The SDL_GPU render driver (`SDL_RENDER_GPU`) is off by default on Wii U.
   Configure SDL with `-DSDL_RENDER_GPU=ON` to build it, and select it with
