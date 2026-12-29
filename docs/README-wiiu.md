@@ -170,11 +170,11 @@ released and regained from the event pump on that thread.
 * Draws, blits and dispatches issued in the background are dropped, as in the
   render driver, and so is a whole render pass that began there. Texture
   uploads, texture copies, texture downloads and mipmap generation are queued
-  and run when the foreground is back (never, if the application exits). A
-  fence that covers a queued download is not signaled until then: waiting on
-  it in the background returns false, as `SDL_WaitForGPUIdle()` does. If a
-  queued download cannot be run (out of memory), waiting on its fence returns
-  false after returning too.
+  and run by the first call from GX2's core after the foreground is back
+  (never, if the application exits). A fence that covers a queued download is
+  not signaled until then: waiting on it in the background returns false, as
+  `SDL_WaitForGPUIdle()` does. If a queued download cannot be run (out of
+  memory), waiting on its fence returns false after returning too.
 * An upload that is queued replaces the earlier ones to the same region (or a
   part of it) if nothing queued in between uses the resource, so a texture that
   is updated every frame keeps only its last update. The queue is limited to

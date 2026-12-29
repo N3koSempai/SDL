@@ -87,21 +87,24 @@
  * So is a call from a thread that may run on any core, as those of SDL_CreateThread(), even if it is on that core now: the
  * system may move it to another one in the middle of a GX2 call, which then writes to the wrong core's pipe and crashes. */
 static SDL_VideoData *g_gx2d_vdata;
-static bool g_gx2d_foreground;     /* set by the foreground listener, with the lock held */
+static bool g_gx2d_foreground;     /* changes with the lock held */
+static volatile bool g_gx2d_acquired;   /* the foreground is back, and the next call from GX2's core takes it (TakeForeground) */
 static Uint32 g_gx2d_core;         /* the one that created the device */
 static OSThread *g_gx2d_thread;    /* the same */
 
-static SDL_INLINE bool GX2D_GpuUsable(void)
+static SDL_INLINE bool GX2D_OnCore(void)
 {
-    if (!g_gx2d_vdata || !g_gx2d_foreground || !g_gx2d_vdata->has_foreground) {
-        return false;
-    }
     OSThread *thread = OSGetCurrentThread();
     return thread == g_gx2d_thread ? OSGetCoreId() == g_gx2d_core : OSGetThreadAffinity(thread) == (1u << g_gx2d_core);
 }
 
-/* Held by every entry point that uses the GPU or the state of the renderer (gx2_lock.c), and by the foreground listener: the
- * foreground does not change between the check of GX2D_GpuUsable() and what is done because of it. Recursive. */
+static SDL_INLINE bool GX2D_GpuUsable(void)
+{
+    return g_gx2d_vdata && g_gx2d_foreground && g_gx2d_vdata->has_foreground && GX2D_OnCore();
+}
+
+/* Held by every entry point that uses the GPU or the state of the renderer (gx2_lock.c), and to give up or take the foreground: it
+ * does not change between the check of GX2D_GpuUsable() and what is done because of it. Recursive. */
 static SDL_Mutex *g_gx2d_lock;
 
 static SDL_INLINE void GX2D_DrawDone(void)

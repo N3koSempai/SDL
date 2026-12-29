@@ -25,6 +25,7 @@
 
 static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);   /* gx2_device.c */
 static void StampDeferred(GX2DRenderer *r);               /* gx2_device.c */
+static void TakeForeground(GX2DRenderer *r);              /* gx2_device.c */
 
 bool GX2D_MustQueue(const GX2DCommandBuffer *cb)
 {
@@ -321,6 +322,9 @@ static void ReplayWork(GX2DRenderer *r)
 static void Enter(GX2DRenderer *r)
 {
     SDL_LockMutex(g_gx2d_lock);
+    if (g_gx2d_acquired && GX2D_OnCore() && r->vdata->has_foreground) {
+        TakeForeground(r);
+    }
     if ((r->num_work || g_gx2d_skipped || r->deferred_unstamped || r->download_done != r->download_seq) && !r->pass_cb &&
         GX2D_GpuUsable()) {
         GX2D_InvalidateSkipped();

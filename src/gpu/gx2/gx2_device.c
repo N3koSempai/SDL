@@ -229,30 +229,41 @@ static bool FencePending(const GX2DRenderer *r, const GX2DFence *f)
 
 /* ---------- device ---------- */
 
+/* With the lock held, on GX2's core: the foreground came back. */
+static void TakeForeground(GX2DRenderer *r)
+{
+    g_gx2d_acquired = false;
+    g_gx2d_foreground = true;
+    GX2D_InvalidateSkipped();   /* before anything else runs on the GPU */
+    GX2D_Mem1Lost(r, true);
+    ReplayWork(r);
+    GX2D_RestorePass(r);
+}
+
 static void GX2D_ForegroundListener(bool acquired, void *userdata)
 {
     GX2DRenderer *r = (GX2DRenderer *)userdata;
+    if (acquired) {
+        /* The lock cannot be waited for here: core 2 may not run until ProcUI's callbacks return, and if one of its threads
+         * was stopped with the lock held the console would be stuck for many seconds. Nothing needs the GPU before the next call. */
+        g_gx2d_acquired = true;
+        return;
+    }
     SDL_LockMutex(g_gx2d_lock);   /* until the state is consistent again: no other thread sees it halfway */
-    if (acquired) {
-        g_gx2d_foreground = true;
-        GX2D_InvalidateSkipped();   /* before anything else runs on the GPU */
+    if (g_gx2d_acquired) {
+        g_gx2d_acquired = false;   /* no call took the foreground: there is nothing to give up */
+        SDL_UnlockMutex(g_gx2d_lock);
+        return;
     }
-    if (!acquired) {
-        /* what other cores queued runs before the buffer work of the background, which is not always queued */
-        GX2D_InvalidateSkipped();
-        ReplayWork(r);
-        StampDeferred(r);
-        /* what was released is freed now: freed after HOME, its MEM1 would go to the new heap */
-        GX2D_DrawDone();
-        GX2D_CollectDeferred(r);
-    }
-    GX2D_Mem1Lost(r, acquired);
-    if (acquired) {
-        ReplayWork(r);
-        GX2D_RestorePass(r);
-    } else {
-        g_gx2d_foreground = false;   /* from here on nothing reaches the GPU: the video driver is about to give it up */
-    }
+    /* what other cores queued runs before the buffer work of the background, which is not always queued */
+    GX2D_InvalidateSkipped();
+    ReplayWork(r);
+    StampDeferred(r);
+    /* what was released is freed now: freed after HOME, its MEM1 would go to the new heap */
+    GX2D_DrawDone();
+    GX2D_CollectDeferred(r);
+    GX2D_Mem1Lost(r, false);
+    g_gx2d_foreground = false;   /* from here on nothing reaches the GPU: the video driver is about to give it up */
     SDL_UnlockMutex(g_gx2d_lock);
 }
 
@@ -265,6 +276,9 @@ static bool GX2D_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
 static void GX2D_DestroyDevice(SDL_GPUDevice *device)
 {
     GX2DRenderer *r = (GX2DRenderer *)device->driverData;
+    if (g_gx2d_acquired && GX2D_OnCore() && r->vdata->has_foreground) {
+        TakeForeground(r);
+    }
     GX2D_DrawDone();
     for (Uint32 i = 0; i < r->num_work; i++) {
         FinishWork(r, &r->work[i]);   /* never ran: the foreground did not come back */
@@ -301,6 +315,7 @@ static void GX2D_DestroyDevice(SDL_GPUDevice *device)
     SDL_DestroyMutex(g_gx2d_lock);
     g_gx2d_lock = NULL;
     g_gx2d_foreground = false;
+    g_gx2d_acquired = false;
     g_gx2d_vdata = NULL;
     g_gx2d_skipped = 0;
     SDL_free(r);
