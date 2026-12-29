@@ -56,6 +56,9 @@ void GX2D_Defer(GX2DRenderer *r, void (*fn)(GX2DRenderer *, void *), void *arg)
         Uint32 cap = r->deferred_cap ? r->deferred_cap * 2 : 64;
         GX2DDeferred *n = (GX2DDeferred *)SDL_realloc(r->deferred, cap * sizeof(*n));
         if (!n) {
+            if (g_gx2d_foreground && !GX2D_GpuUsable()) {
+                return;   /* no memory for the list and no way to wait for the GPU, which may be using it: it is lost */
+            }
             /* no memory for the list: free now, waiting for the GPU */
             GX2D_DrawDone();
             fn(r, arg);
@@ -67,8 +70,29 @@ void GX2D_Defer(GX2DRenderer *r, void (*fn)(GX2DRenderer *, void *), void *arg)
     GX2D_Flush();
     r->deferred[r->num_deferred].fn = fn;
     r->deferred[r->num_deferred].arg = arg;
-    r->deferred[r->num_deferred].ts = GX2GetLastSubmittedTimeStamp();
+    if (g_gx2d_foreground && !GX2D_GpuUsable()) {
+        r->deferred[r->num_deferred].ts = GX2D_TS_UNKNOWN;
+        r->deferred_unstamped = true;
+    } else {
+        r->deferred[r->num_deferred].ts = GX2GetLastSubmittedTimeStamp();
+    }
     r->num_deferred++;
+}
+
+/* On GX2's core: everything recorded so far is submitted, so what other threads released can be freed after it. */
+static void StampDeferred(GX2DRenderer *r)
+{
+    if (!r->deferred_unstamped) {
+        return;
+    }
+    GX2D_Flush();
+    const OSTime ts = GX2GetLastSubmittedTimeStamp();
+    for (Uint32 i = 0; i < r->num_deferred; i++) {
+        if (r->deferred[i].ts == GX2D_TS_UNKNOWN) {
+            r->deferred[i].ts = ts;
+        }
+    }
+    r->deferred_unstamped = false;
 }
 
 void GX2D_CollectDeferred(GX2DRenderer *r)
@@ -217,6 +241,7 @@ static void GX2D_ForegroundListener(bool acquired, void *userdata)
         /* what other cores queued runs before the buffer work of the background, which is not always queued */
         GX2D_InvalidateSkipped();
         ReplayWork(r);
+        StampDeferred(r);
         /* what was released is freed now: freed after HOME, its MEM1 would go to the new heap */
         GX2D_DrawDone();
         GX2D_CollectDeferred(r);
@@ -894,6 +919,10 @@ static SDL_GPUDevice *GX2D_CreateDevice(bool debug_mode, bool prefer_low_power, 
     r->vdev = vdev;
     r->vdata = (SDL_VideoData *)vdev->internal;
     g_gx2d_core = OSGetCoreId();
+    g_gx2d_thread = OSGetCurrentThread();
+    if (OSGetThreadAffinity(g_gx2d_thread) != (1u << g_gx2d_core)) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: the device is created by a thread that may change cores: use the main thread");
+    }
     g_gx2d_foreground = true;
     g_gx2d_vdata = r->vdata;
     r->ubo_region_size = GX2D_UboRegionSize();

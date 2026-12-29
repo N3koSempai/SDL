@@ -238,7 +238,7 @@ static void GX2D_GenerateMipmaps(SDL_GPUCommandBuffer *commandBuffer, SDL_GPUTex
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "SDL_gpu/GX2: generating mipmaps needs SDL_GPU_TEXTUREUSAGE_COLOR_TARGET");
         return;
     }
-    if (!GX2D_GpuUsable()) {
+    if (GX2D_MustQueue(cb)) {
         GX2DWork work;
         SDL_zero(work);
         work.type = GX2D_WORK_MIPMAPS;

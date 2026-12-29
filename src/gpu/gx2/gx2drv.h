@@ -29,6 +29,7 @@
 #include "video/SDL_sysvideo.h"
 #include "video/wiiu/SDL_wiiuvideo.h"
 #include "video/wiiu/SDL_wiiu_gfx_heap.h"
+#include <coreinit/thread.h>
 
 #include <coreinit/memdefaultheap.h>
 #include <coreinit/cache.h>
@@ -82,14 +83,21 @@
  * The app can still reach the driver at that point (the last frame after SDL_EVENT_QUIT, SDL_WaitForGPUIdle, SDL_DestroyGPUDevice),
  * so the driver turns these calls into no-ops while the foreground is not held.
  * GX2 only takes commands from the core it was initialized on, so a call from another core is treated as one made without the
- * foreground: a core 2 thread, the only ones that run while the HOME menu is open, cannot know when the foreground is back. */
+ * foreground: a core 2 thread, the only ones that run while the HOME menu is open, cannot know when the foreground is back.
+ * So is a call from a thread that may run on any core, as those of SDL_CreateThread(), even if it is on that core now: the
+ * system may move it to another one in the middle of a GX2 call, which then writes to the wrong core's pipe and crashes. */
 static SDL_VideoData *g_gx2d_vdata;
 static bool g_gx2d_foreground;     /* set by the foreground listener, with the lock held */
 static Uint32 g_gx2d_core;         /* the one that created the device */
+static OSThread *g_gx2d_thread;    /* the same */
 
 static SDL_INLINE bool GX2D_GpuUsable(void)
 {
-    return g_gx2d_vdata && g_gx2d_foreground && g_gx2d_vdata->has_foreground && OSGetCoreId() == g_gx2d_core;
+    if (!g_gx2d_vdata || !g_gx2d_foreground || !g_gx2d_vdata->has_foreground) {
+        return false;
+    }
+    OSThread *thread = OSGetCurrentThread();
+    return thread == g_gx2d_thread ? OSGetCoreId() == g_gx2d_core : OSGetThreadAffinity(thread) == (1u << g_gx2d_core);
 }
 
 /* Held by every entry point that uses the GPU or the state of the renderer (gx2_lock.c), and by the foreground listener: the
@@ -362,6 +370,10 @@ typedef struct GX2DWindow
     bool presented;
 } GX2DWindow;
 
+/* Released by a thread that cannot flush what GX2's core has recorded, which may use the resource: the next call from GX2's
+ * core flushes and gives it a time stamp. */
+#define GX2D_TS_UNKNOWN ((OSTime)SDL_MAX_SINT64)
+
 typedef struct GX2DDeferred
 {
     void (*fn)(GX2DRenderer *, void *);
@@ -390,8 +402,10 @@ struct GX2DRenderer
 
     GX2DDeferred *deferred;
     Uint32 num_deferred, deferred_cap;
+    bool deferred_unstamped;       /* some have GX2D_TS_UNKNOWN */
     GX2DWork *work;                /* queued in the background, see GX2DWork */
     Uint32 num_work, work_cap, work_bytes;
+    bool replaying;                /* the queue is running: nothing is queued */
     bool work_full;                /* the limit has been logged since the queue last ran */
     GX2DCommandBuffer replay_cb;   /* records the queued work */
     Uint32 download_seq;           /* downloads queued so far */
@@ -439,6 +453,10 @@ bool GX2D_AllocWorkData(GX2DRenderer *r, GX2DWork *w, Uint32 size);   /* gx2_que
  * may read what it brings, or be overwritten by it, has to run after it. From another core it is always queued: the GPU may be
  * using the buffer, and only GX2's core can wait for it. */
 bool GX2D_QueueBuffers(const GX2DRenderer *r);   /* gx2_queue.c */
+
+/* Texture work has to be queued: the GPU cannot be used from here, or another thread has a render pass open, whose state the
+ * copy would change. */
+bool GX2D_MustQueue(const GX2DCommandBuffer *cb);   /* gx2_queue.c */
 void GX2D_TextureTouched(GX2DCommandBuffer *cb, GX2DTexture *t);
 bool GX2D_IsBGRA(SDL_GPUTextureFormat format);
 void GX2D_InitColorBuffer(GX2ColorBuffer *cbuf, SDL_GPUTextureFormat format);

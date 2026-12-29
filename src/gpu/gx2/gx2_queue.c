@@ -19,14 +19,22 @@
   3. This notice may not be removed or altered from any source distribution.
 */
 
-/* Work of the SDL_gpu -> GX2 driver issued without the foreground, or from a core that is not GX2's: it is queued, and recorded
- * when the foreground is back, or by the next call from GX2's core. Everything here runs with the lock held. Compiled inside gx2_driver.c (single translation unit), after gx2_blit.c and before gx2_device.c. */
+/* Work of the SDL_gpu -> GX2 driver issued without the foreground, or from a thread that is not fixed to GX2's core: it is
+ * queued, and recorded when the foreground is back, or by the next call from GX2's core. Everything here runs with the lock
+ * held. Compiled inside gx2_driver.c (single translation unit), after gx2_blit.c and before gx2_device.c. */
 
 static void GX2D_FlushDownloads(GX2DCommandBuffer *cb);   /* gx2_device.c */
+static void StampDeferred(GX2DRenderer *r);               /* gx2_device.c */
+
+bool GX2D_MustQueue(const GX2DCommandBuffer *cb)
+{
+    return !GX2D_GpuUsable() || (cb->r->pass_cb && cb->r->pass_cb != cb);
+}
 
 bool GX2D_QueueBuffers(const GX2DRenderer *r)
 {
-    return !GX2D_GpuUsable() && (g_gx2d_foreground || r->download_done != r->download_seq);
+    /* on GX2's core something is pending only while another thread has a render pass open */
+    return !r->replaying && (r->download_done != r->download_seq || (g_gx2d_foreground && !GX2D_GpuUsable()));
 }
 
 static bool CoversDownload(Uint32 from, Uint32 to, Uint32 seq)
@@ -246,6 +254,8 @@ static void ReplayWork(GX2DRenderer *r)
     }
     GX2DCommandBuffer *cb = &r->replay_cb, *pass_cb = r->pass_cb;
     SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)cb;
+    r->pass_cb = NULL;            /* one that is open does not make this wait: the caller restores its state */
+    r->replaying = true;
     GX2SetContextState(r->ctx);   /* the video driver left its own current */
     for (Uint32 i = 0; i < r->num_work; i++) {
         GX2DWork *w = &r->work[i];
@@ -298,6 +308,7 @@ static void ReplayWork(GX2DRenderer *r)
         FinishWork(r, w);
     }
     r->num_work = 0;
+    r->replaying = false;
     r->work_full = false;
     r->download_done = r->download_seq;
     r->pass_cb = pass_cb;   /* the internal passes of the mipmaps cleared it */
@@ -310,9 +321,11 @@ static void ReplayWork(GX2DRenderer *r)
 static void Enter(GX2DRenderer *r)
 {
     SDL_LockMutex(g_gx2d_lock);
-    if ((r->num_work || g_gx2d_skipped || r->download_done != r->download_seq) && !r->pass_cb && GX2D_GpuUsable()) {
+    if ((r->num_work || g_gx2d_skipped || r->deferred_unstamped || r->download_done != r->download_seq) && !r->pass_cb &&
+        GX2D_GpuUsable()) {
         GX2D_InvalidateSkipped();
         ReplayWork(r);
+        StampDeferred(r);
     }
 }
 

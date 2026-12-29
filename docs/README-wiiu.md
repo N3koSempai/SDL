@@ -182,10 +182,15 @@ released and regained from the event pump on that thread.
   error, and a download that is dropped fails as above.
 * Calls from several threads are serialized by a lock. GX2 takes commands from
   one core only, the one the device was created on (the main thread's), so
-  calls from a thread on another core behave as in the background even with the
-  foreground held: draws, blits and dispatches are dropped, and copy work,
-  buffers included, is queued and run by the next call from GX2's core outside a
-  render pass. Give a thread that has to draw the affinity of that core.
+  calls from a thread that is not fixed to that core behave as in the background
+  even with the foreground held: draws, blits and dispatches are dropped, and
+  copy work, buffers included, is queued and run by the next call from GX2's
+  core outside a render pass. The threads of `SDL_CreateThread()` are among
+  them: they may change cores at any time, even in the middle of a GX2 call. A
+  thread that has to draw must be created with `OSCreateThread()` and the
+  affinity of that core (`OSSetThreadAffinity()` had no effect on a running
+  thread on the console), and must not open a render pass while another thread
+  has one open.
 * HOME is handled by the event pump. It is best to pump events between render
   passes. If the foreground changes inside one, the driver restores the pass
   and the following draws work, but whatever was in MEM1 (see

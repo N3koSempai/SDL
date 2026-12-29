@@ -1061,7 +1061,7 @@ static void GX2D_UploadToTexture(SDL_GPUCommandBuffer *commandBuffer, const SDL_
     const Uint32 srow = (src->pixels_per_row ? BlockCount(src->pixels_per_row, comp) : bw) * bpp;
     const Uint32 srows = src->rows_per_layer ? BlockCount(src->rows_per_layer, comp) : bh;
     const Uint8 *texels = (const Uint8 *)tb->data + src->offset;
-    if (GX2D_GpuUsable()) {
+    if (!GX2D_MustQueue(cb)) {
         UploadTexels(cb, t, texels, srow, srows, dst);
         return;
     }
@@ -1204,7 +1204,7 @@ static void GX2D_CopyTextureToTexture(SDL_GPUCommandBuffer *commandBuffer, const
         GX2D_UNSUPPORTED_LOG("copy between textures of different formats");
         return;
     }
-    if (!GX2D_GpuUsable()) {
+    if (GX2D_MustQueue(cb)) {
         GX2DWork work;
         SDL_zero(work);
         work.type = GX2D_WORK_COPY;
@@ -1358,7 +1358,7 @@ static void GX2D_DownloadFromTexture(SDL_GPUCommandBuffer *commandBuffer, const 
         GX2D_UNSUPPORTED_LOG("download of depth textures");
         return;
     }
-    if (!GX2D_GpuUsable()) {
+    if (GX2D_MustQueue(cb)) {
         GX2DWork work;
         SDL_zero(work);
         work.type = GX2D_WORK_DOWNLOAD;
